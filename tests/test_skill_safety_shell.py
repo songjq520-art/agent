@@ -379,3 +379,91 @@ def test_registry_activate_sees_new_body_after_change(root):
     registry.discover(root)
     loaded = registry.activate("pdf-tools")
     assert "第二步" in loaded.body
+
+
+# ---------- 换行符规范形：CRLF / LF 同一段文字视为同一内容 ----------
+# 十二跑在 Windows 上，技能文件落盘常是 CRLF；壳若逐字节比对，
+# 会把「没改」误判成「改了」（假通知、假留痕）。以下用例一律用
+# write_bytes 直接写 \r\n 字节造 CRLF，不靠平台文本模式，
+# 保证 Linux 上也能复现 Windows 的场景。
+
+
+def _crlf_bytes(text):
+    return text.replace("\n", "\r\n").encode("utf-8")
+
+
+def make_skill_bytes(root, dir_name, content_bytes, extra_bytes=None):
+    skill_dir = root / dir_name
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_bytes(content_bytes)
+    for rel, data in (extra_bytes or {}).items():
+        target = skill_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return skill_dir
+
+
+def test_crlf_on_disk_same_content_apply_change_is_noop(tmp_path):
+    make_skill_bytes(tmp_path, "pdf-tools", _crlf_bytes(SKILL_MD_V1))
+    shell = make_shell(tmp_path)
+    result = shell.apply_change(
+        "pdf-tools", {"SKILL.md": SKILL_MD_V1}, actor="self-review"
+    )
+    assert result.changed is False
+    assert result.notification is None
+    assert shell.snapshots("pdf-tools") == []  # 没提交
+    assert shell.audit_trail("pdf-tools") == []  # 没留痕
+
+
+def test_crlf_skill_real_change_writes_lf_and_rollback_restores(tmp_path):
+    make_skill_bytes(tmp_path, "pdf-tools", _crlf_bytes(SKILL_MD_V1))
+    shell = make_shell(tmp_path)
+    changed = shell.apply_change(
+        "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review"
+    )
+    assert changed.changed is True
+    # 真改落盘是 LF 规范形
+    assert (tmp_path / "pdf-tools" / "SKILL.md").read_bytes() == SKILL_MD_V2.encode(
+        "utf-8"
+    )
+    back = shell.rollback("pdf-tools", actor="self-review")
+    assert back.changed is True
+    # 回滚恢复的也是 LF 规范形，与原文逐字节一致
+    assert (tmp_path / "pdf-tools" / "SKILL.md").read_bytes() == SKILL_MD_V1.encode(
+        "utf-8"
+    )
+
+
+def test_crlf_extra_file_same_content_is_noop(tmp_path):
+    # 资源文件（非 SKILL.md）同样按规范形比对
+    make_skill_bytes(
+        tmp_path,
+        "pdf-tools",
+        SKILL_MD_V1.encode("utf-8"),
+        extra_bytes={"references/notes.md": "备注 v1\r\n第二行\r\n".encode("utf-8")},
+    )
+    shell = make_shell(tmp_path)
+    result = shell.apply_change(
+        "pdf-tools", {"references/notes.md": "备注 v1\n第二行\n"}, actor="self-review"
+    )
+    assert result.changed is False
+    assert result.notification is None
+    assert shell.audit_trail("pdf-tools") == []
+
+
+def test_binary_file_bytes_never_normalized(tmp_path):
+    # 二进制文件（UTF-8 解不开）按原始字节处理：内含 \r\n 字节也不能动
+    blob = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\r\n\x89"
+    make_skill_bytes(
+        tmp_path,
+        "pdf-tools",
+        SKILL_MD_V1.encode("utf-8"),
+        extra_bytes={"assets/pic.bin": blob},
+    )
+    shell = make_shell(tmp_path)
+    shell.snapshot("pdf-tools")
+    again = shell.snapshot("pdf-tools")
+    assert again.changed is False  # 二进制原样，不报假差异
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    # 整体落盘后二进制仍逐字节原样
+    assert (tmp_path / "pdf-tools" / "assets" / "pic.bin").read_bytes() == blob

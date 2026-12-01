@@ -23,6 +23,11 @@
 #   skills/registry.py 的发现口径一致（root 的一级子目录、含 SKILL.md）。
 #   历史仓库与审计日志默认放在 root/.skill-safety/ 下；该目录没有
 #   SKILL.md，registry 的 discover 天然跳过它，不会混进技能索引。
+# 换行符口径：壳内统一以 LF 为文本规范形——十二跑在 Windows 上，
+#   技能文件落盘常是 CRLF，若逐字节比对会把「没改」误判成「改了」
+#   （假通知、假留痕）。读现行内容、读历史内容、编码传入内容三处
+#   都先归一化（\r\n → \n）再比对 / 提交 / 落盘；只有能按 UTF-8
+#   解码的内容才归一化，二进制文件按原始字节处理、绝不动。
 
 from __future__ import annotations
 
@@ -89,6 +94,21 @@ class AuditRecord:
 
 def _is_ignored(rel: PurePosixPath) -> bool:
     return any(part in _IGNORED_PARTS for part in rel.parts) or rel.suffix in _IGNORED_SUFFIXES
+
+
+def _normalize_text_bytes(data: bytes) -> bytes:
+    """把文本内容归一化成 LF 规范形（\\r\\n → \\n）。
+
+    只有能按 UTF-8 严格解码的内容才归一化；解不开的按二进制
+    原样返回——二进制文件里出现的 \\r\\n 字节是内容本身，绝不能动。
+    """
+    if b"\r\n" not in data:
+        return data
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data
+    return text.replace("\r\n", "\n").encode("utf-8")
 
 
 class SkillSafetyShell:
@@ -171,7 +191,7 @@ class SkillSafetyShell:
             rel = PurePosixPath(item.relative_to(skill_dir).as_posix())
             if _is_ignored(rel):
                 continue
-            tree[rel.as_posix()] = item.read_bytes()
+            tree[rel.as_posix()] = _normalize_text_bytes(item.read_bytes())
         return tree
 
     def _write_tree(self, name: str, tree: dict[str, bytes]) -> None:
@@ -274,7 +294,7 @@ class SkillSafetyShell:
                 continue
             rel = entry[len(prefix) :]
             content = self._git("show", f"{commit}:{entry}").stdout
-            tree[rel] = content
+            tree[rel] = _normalize_text_bytes(content)
         if SKILL_FILE_NAME not in tree:
             raise SkillSafetyError(f"提交 {commit[:8]} 里没有技能 {name!r} 的完整内容")
         return tree
@@ -383,8 +403,9 @@ class SkillSafetyShell:
         changes：POSIX 相对路径 → 新内容（str）；值为 None 表示删该文件。
         流程（顺序即安全顺序）：
           1. 保护名单硬拦（拦下留痕）；
-          2. 在内存里算改后内容，与现状逐字节比——没差异直接返回
-             changed=False，不提交、不留痕、不通知；
+          2. 在内存里算改后内容，与现状比对（两边都先归一化成
+             LF 规范形，CRLF / LF 同一段文字算同一内容）——没差异
+             直接返回 changed=False，不提交、不留痕、不通知；
           3. 改后的 SKILL.md 先在内存里过格式校验（且 name 不许变），
              不过就不落盘；
           4. 把改前状态提交成快照（回滚点），再落盘、镜像提交新状态；
@@ -409,7 +430,7 @@ class SkillSafetyShell:
                     del after_tree[rel_posix]
                     touched.append(rel_posix)
             else:
-                data = content.encode("utf-8")
+                data = _normalize_text_bytes(content.encode("utf-8"))
                 if after_tree.get(rel_posix) != data:
                     after_tree[rel_posix] = data
                     touched.append(rel_posix)
