@@ -105,9 +105,14 @@ def _check_value(value, schema, where):
             return f"{where} 最多只能有 {schema['maxItems']} 项"
     if isinstance(value, dict):
         properties = schema.get("properties") or {}
-        for key in value:
-            if key not in properties:
-                return f"{where} 里有多余参数 {key!r}，工具定义里没有它"
+        # additionalProperties: true 是 JSON Schema 的正式写法，表示
+        # 这个对象收任意键（比如定时器的 tool_args——它装的是另一个
+        # 工具的参数，登记时没法预先列全）。只有显式写了 true 才放行，
+        # 没写的对象照旧严格拒绝未知键（2026-12-01 工具层块加）。
+        if schema.get("additionalProperties") is not True:
+            for key in value:
+                if key not in properties:
+                    return f"{where} 里有多余参数 {key!r}，工具定义里没有它"
         for key in schema.get("required") or []:
             if key not in value:
                 return f"{where} 缺少必填参数 {key!r}"

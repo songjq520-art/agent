@@ -47,7 +47,8 @@ _REGISTRY = {}
 
 def register_tool(name, description, parameters, output, risk_level,
                   needs_confirmation, tier2=False, replay_safe=True,
-                  side_effect_free=False, timeout=60, precheck=None):
+                  side_effect_free=False, timeout=60, precheck=None,
+                  source="builtin"):
     """登记一个工具。返回一个装饰器，装饰真正干活的函数。
 
     参数说明见文件头。risk_level 只认 "low" / "medium" / "high"，
@@ -60,6 +61,13 @@ def register_tool(name, description, parameters, output, risk_level,
     匹配结果，确认卡上原样显示——卡只显示 args，不改卡片渲染）。
     precheck 只读、不改库，确认前和执行前各跑一次（执行前再验一遍，
     防卡建好后库变了）。
+    source（工具层＋MCP 块，2026-12-01）：这条登记的来源——
+    "builtin" 是十二自带工具（默认，旧登记不传就是这个）；
+    "mcp:<服务器名>" 是经 MCP 接进来的外部工具。来源只做管理用：
+    unregister_tools(source) 按来源批量注销（MCP 热加载时换掉一台
+    服务器的全部工具），tool_definitions() 和网关都不看它，
+    内部工具的行为完全不变。重名报错的语义也不变——外部工具靠
+    命名空间前缀防撞名（见 tools/mcp/bridge.py），不靠放宽这里。
     """
 
     if risk_level not in ("low", "medium", "high"):
@@ -83,6 +91,7 @@ def register_tool(name, description, parameters, output, risk_level,
             "side_effect_free": bool(side_effect_free),
             "timeout": timeout,
             "precheck": precheck,
+            "source": source,
             "func": func,
         }
         return func
@@ -95,9 +104,33 @@ def get_tool(name):
     return _REGISTRY.get(name)
 
 
-def list_tools():
-    """所有已登记工具的列表（按登记顺序），返回副本，改它不影响登记表。"""
-    return list(_REGISTRY.values())
+def list_tools(source=None):
+    """已登记工具的列表（按登记顺序），返回副本，改它不影响登记表。
+    source 不传时返回全部；传了只返回该来源的（比如 "mcp:scrapling"）。"""
+    tools = list(_REGISTRY.values())
+    if source is not None:
+        tools = [tool for tool in tools if tool.get("source", "builtin") == source]
+    return tools
+
+
+def unregister_tools(source):
+    """按来源批量注销工具，返回注销掉的名字列表（工具层＋MCP 块）。
+
+    给 MCP 热加载用：一台外部服务器的工具全部换新时，先按
+    "mcp:<服务器名>" 注销旧的、再登记新的。只许注销带来源标记的
+    动态工具——"builtin" 是十二自带工具，注销它等于把内部工具
+    拆了，直接拒绝；没登记过的来源返回空列表，不报错。
+    注意：在跑的任务手里已经发给模型的工具定义是当时的快照，
+    注销只影响之后新任务看到的定义（口径：新任务用新定义）。"""
+    if source == "builtin":
+        raise ValueError("自带工具（builtin）不许按来源注销。")
+    removed = [
+        name for name, tool in _REGISTRY.items()
+        if tool.get("source", "builtin") == source
+    ]
+    for name in removed:
+        del _REGISTRY[name]
+    return removed
 
 
 def tool_definitions():
