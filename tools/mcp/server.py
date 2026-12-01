@@ -1,0 +1,170 @@
+# tools/mcp/server.py（把十二的工具以 MCP 协议暴露出去：stdio）
+# 作用：外部 MCP 客户端（别的 Agent、IDE 等）能发现并调用十二
+#   已登记的工具。实现 initialize / ping / tools/list /
+#   tools/call，传输先做 stdio（逐行 JSON-RPC）。
+#   启动：python -m tools.mcp.server
+# 暴露口径（第一版，从严）：
+#   - 只暴露 low 风险、不需确认的工具（只读类）——确认类工具
+#     在 MCP 场景里没有 BOOS 点确认卡的通道，硬暴露等于绕过
+#     确认，所以不列、调也拒；
+#   - 外部 MCP 工具（source 以 "mcp:" 开头的）不再往外转暴露，
+#     防套娃和来源混乱；
+#   - tools/call 一律转 ToolGateway.execute()：参数校验、禁令、
+#     审计与内部调用完全一致，确认/拒绝决定翻成 MCP 的 isError。
+# 环境变量 SHIER_MCP_SERVER_TOOLS 可逗号分隔额外指定要暴露的
+#   工具名（仍须满足 low + 不确认，指定了不合规的也不暴露）。
+
+import json
+import os
+import sys
+
+from tools.mcp.bridge import map_internal_result
+from tools.mcp.client import PROTOCOL_VERSION
+from tools.tool_registry import list_tools
+
+_SERVER_INFO = {"name": "twelve-tools", "version": "0.1.0"}
+
+
+def exposed_tools():
+    """当前可对外暴露的工具登记列表（口径见文件头）。"""
+    extra = {
+        name.strip()
+        for name in os.environ.get("SHIER_MCP_SERVER_TOOLS", "").split(",")
+        if name.strip()
+    }
+    exposed = []
+    for tool in list_tools():
+        if str(tool.get("source", "builtin")).startswith("mcp:"):
+            continue
+        if tool["risk_level"] != "low" or tool["needs_confirmation"]:
+            continue
+        if extra and tool["name"] not in extra:
+            continue
+        exposed.append(tool)
+    return exposed
+
+
+class MCPServer:
+    """stdio MCP 服务器：handle() 处理一条 JSON-RPC 消息，
+    返回响应字典（通知返回 None）。"""
+
+    def __init__(self, gateway=None):
+        self._gateway = gateway
+
+    def _get_gateway(self):
+        if self._gateway is None:
+            from tools.tool_gateway import ToolGateway
+
+            self._gateway = ToolGateway()
+        return self._gateway
+
+    def handle(self, message):
+        if not isinstance(message, dict):
+            return self._error(None, -32600, "请求不是 JSON 对象。")
+        method = message.get("method")
+        request_id = message.get("id")
+        params = message.get("params") or {}
+        if method == "initialize":
+            return self._result(request_id, {
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": {"tools": {}},
+                "serverInfo": _SERVER_INFO,
+            })
+        if method == "ping":
+            return self._result(request_id, {})
+        if method == "tools/list":
+            tools = [
+                {
+                    "name": tool["name"],
+                    "description": tool["description"],
+                    "inputSchema": tool["parameters"],
+                }
+                for tool in exposed_tools()
+            ]
+            return self._result(request_id, {"tools": tools})
+        if method == "tools/call":
+            return self._result(request_id, self._call_tool(params))
+        if request_id is None:
+            return None  # 通知（如 notifications/initialized）：不用回
+        return self._error(request_id, -32601, f"不支持的方法：{method}")
+
+    def _call_tool(self, params):
+        name = params.get("name") or ""
+        arguments = params.get("arguments") or {}
+        exposed = {tool["name"] for tool in exposed_tools()}
+        if name not in exposed:
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": f"工具 {name} 不对外暴露（只暴露 low 风险、不需确认的工具）。",
+                }],
+                "isError": True,
+            }
+        outcome = self._get_gateway().execute(
+            name, arguments, task_id="mcp-server"
+        )
+        if outcome.get("decision") == "needs_approval":
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": "该工具需要 BOOS 确认，MCP 通道不执行。",
+                }],
+                "isError": True,
+            }
+        if outcome.get("decision") != "ok":
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": outcome.get("reason") or "工具调用被拒绝。",
+                }],
+                "isError": True,
+            }
+        return map_internal_result(outcome.get("result") or {})
+
+    @staticmethod
+    def _result(request_id, result):
+        return {"jsonrpc": "2.0", "id": request_id, "result": result}
+
+    @staticmethod
+    def _error(request_id, code, message):
+        return {
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": code, "message": message},
+        }
+
+    def serve_stdio(self, stdin=None, stdout=None):
+        stdin = stdin or sys.stdin
+        stdout = stdout or sys.stdout
+        for line in stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                message = json.loads(line)
+            except ValueError:
+                continue
+            response = self.handle(message)
+            if response is not None:
+                stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
+                stdout.flush()
+
+
+def main():
+    # 工具登记是惰性的：先把内置工具都登记上，暴露清单才完整。
+    from tools.agent_loop import AgentLoop  # noqa: F401 - 触发登记导入链
+
+    from tools.calc_tool import register_calc_tools
+    from tools.fetch_tool import register_fetch_tool
+    from tools.memory_tool import register_memory_tools
+    from tools.search_tool import register_search_tool
+
+    register_search_tool()
+    register_memory_tools()
+    register_calc_tools()
+    register_fetch_tool()
+    MCPServer().serve_stdio()
+
+
+if __name__ == "__main__":
+    main()

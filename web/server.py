@@ -2761,6 +2761,40 @@ def start_memory_maintenance(store):
     return scheduler
 
 
+def start_tool_services(store):
+    """给服务挂工具层服务（工具层＋MCP 块，2026-12-01）：
+    通用定时器（TimerService，状态文件放记忆库旁边，和维护调度
+    同一个目录口径）＋ MCP 接入（MCPManager 读仓库根 mcp.json、
+    登记外部工具、起配置热盯线程）。返回 (timer_service,
+    mcp_manager)；哪件挂不上只记日志返回 None，绝不拦服务启动。"""
+    if store is not None and getattr(store, "ledger_path", None):
+        state_dir = Path(store.ledger_path).parent
+    else:
+        state_dir = Path(__file__).resolve().parent.parent / "memory"
+    timer_service = None
+    try:
+        from tools.timers import TimerService, set_timer_service
+
+        timer_service = set_timer_service(
+            TimerService(state_dir / "timers_state.json")
+        )
+    except Exception:
+        logger.warning("定时器服务启动失败：定时器工具暂不可用。", exc_info=True)
+    mcp_manager = None
+    try:
+        from tools.mcp.bridge import MCPManager, set_mcp_manager
+
+        mcp_manager = MCPManager()
+        mcp_manager.load()
+        mcp_manager.start_watcher()
+        set_mcp_manager(mcp_manager)
+        for name, info in mcp_manager.status().items():
+            print(f"MCP 服务器 {name}：{info.get('state')}（{info.get('detail')}）", flush=True)
+    except Exception:
+        logger.warning("MCP 接入启动失败：外部 MCP 工具暂不可用。", exc_info=True)
+    return timer_service, mcp_manager
+
+
 def main(argv=None):
     """命令行入口：解析端口参数，启动服务，按 Ctrl+C 停止。"""
     parser = argparse.ArgumentParser(description="个人多模型 Agent 本地网页入口")
@@ -2886,6 +2920,11 @@ def main(argv=None):
             print("记忆维护调度已启动：衰减每天一次、自检每月一次（到期才跑）。", flush=True)
         except Exception:
             logger.warning("记忆维护调度启动失败：衰减/自检暂不自动跑。", exc_info=True)
+    # 工具层＋MCP 块（2026-12-01）：通用定时器 + MCP 接入。
+    # 挂不上只记日志，不拦启动；关机时在下面停掉。
+    timer_service, mcp_manager = start_tool_services(memory_store)
+    if timer_service is not None:
+        print("定时器服务已启动。", flush=True)
     print(f"本地网页入口已启动：http://{config.host}:{config.port}", flush=True)
     print("在浏览器打开上面的地址就能对话，按 Ctrl+C 停止服务。", flush=True)
     try:
@@ -2915,6 +2954,17 @@ def main(argv=None):
         _state.flush_summary()
     except Exception:
         logger.warning("停服务时总结对话失败。", exc_info=True)
+    # 工具层服务关机：停定时器线程、断开 MCP 连接并注销外部工具。
+    if timer_service is not None:
+        try:
+            timer_service.stop()
+        except Exception:
+            logger.warning("停定时器服务失败。", exc_info=True)
+    if mcp_manager is not None:
+        try:
+            mcp_manager.shutdown()
+        except Exception:
+            logger.warning("停 MCP 接入失败。", exc_info=True)
     return 0
 
 
