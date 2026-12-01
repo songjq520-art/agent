@@ -1004,7 +1004,7 @@ class SkillSafetyShell:
         if not self.outbox_path.is_file():
             return []
         return [
-            segment
+            segment[:-1] if segment.endswith(b"\r") else segment
             for segment in self.outbox_path.read_bytes().split(b"\n")
             if segment.strip()
         ]
