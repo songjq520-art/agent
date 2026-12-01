@@ -75,10 +75,16 @@
 #   - 同一认可内容贯穿核验→构建→提交（R2-F1）：guard 返回它核验
 #     当刻的现行内容，构建只用这份基准；落盘前复核现行与基准
 #     一致、落盘后复核与目标一致、镜像提交后核对提交内容与基准 /
-#     目标一致，任一处对不上就明确拒绝＋留痕，不静默认账。要说清
-#     的边界：壳锁管不住不持锁的任意外写，物理上拦不住别人在核验
-#     后、落盘前改文件——本壳保证的是竞态必被检出并拒绝，不宣称
-#     能阻止外写本身。
+#     目标一致，任一处对不上就明确拒绝＋留痕，不静默认账。竞态
+#     保证的准确口径（补修第三轮 R3-F1 收窄，见下）：保证只有两
+#     条——持锁调用者之间完全串行、锁内无竞态；壳外写只要在任一
+#     检查点（核验、落盘前复核、落盘后复核、提交后核对）时已经
+#     落在现行目录里，必在该检查点被检出并拒绝。不在保证内的：
+#     任意壳外写若正好落在最后一次复核之后、目录交换完成之前
+#     的窗口内，可能被整树交换覆盖而不在检出保证内——被覆盖的
+#     外写是被丢弃、不是被认账（基线只会推进到受控目标内容）；
+#     交换完成后仍存活于现行目录的外写，由 detect_external_
+#     changes 在下次对账时检出。本壳不宣称能阻止外写本身。
 #   - 操作日志同标准修尾＋结构核对（R2-F3）：operations.jsonl
 #     追加前与待发箱一样修尾（坏尾保全到 operations.corrupt.log、
 #     隔离、留审计）；恢复时先核对意图结构（skill / action / 改前
@@ -95,6 +101,28 @@
 #     基线每次推进同步在 operations.jsonl 留锚点记录供核对。
 #     同样说清：这防的是损坏与误指，不抵御能任意篡改本机全部
 #     状态文件的攻击者——那种可信锚不在本壳职责内。
+# 补修第三轮（2026-12-01，针对贵妃第三轮复验 R3-F1–R3-F4）：
+#   - 竞态保证口径收窄（R3-F1）：见上 R2-F1 条的准确表述——检查
+#     点已落盘的外写必检出、锁内完全串行；最后复核后至交换完成
+#     的窗口不在检出保证内，不再用「竞态必被检出」这类无限定
+#     措辞。
+#   - 交换恢复失败不终态化（R3-F2）：目录交换恢复出错、或磁盘
+#     实况不凑手没能恢复完，该操作保持未终结，后续任一持锁入口
+#     在故障解除后继续完成恢复，不许落进内容冲突判定被标
+#     conflict 埋掉；未完成交换经 recovery_issues() 以
+#     kind="swap_pending" 持续可见，恢复成功后自动消项。只有
+#     交换记录已终结、磁盘实况确属第三种内容（既非改前也非改
+#     后）才走 conflict 留人工。
+#   - 恢复写基线前先核锚点（R3-F3）：_set_baseline 落笔前先核对
+#     baselines.json 现存指针与 operations.jsonl 最后锚点的一致
+#     性；不一致（锚点已落/指针未落的崩溃中间态、指针被回写、
+#     文件缺条目而日志有记录）一律走存疑处置（保全原件、留
+#     baseline_suspect 审计、抛错），恢复路径也不许静默补平——
+#     兑现第二轮点名的中间态从严契约。
+#   - 恢复补齐同样过提交后核对（R3-F4）：_recover_one 补镜像提
+#     交后，提交内容哈希必须等于操作意图的改后哈希；对不上
+#     （恢复期间壳外改动混入提交）不推进基线、不发通知，标
+#     conflict 留痕待人工，与正常路径同一标准。
 # 边界（不推翻决定九、十四）：本模块只做壳本身——不接聊天 / 主流程，
 #   不实现「自生成技能自动转正」，第一批技能仍须人工点头转正；
 #   apply_change 是以后放权自动改时预留的唯一写入口，本块不接调用方。
@@ -304,8 +332,10 @@ class SkillSafetyShell:
     def _locked(self):
         """全壳串行锁：覆盖一次公开操作的完整事务（核验→写→提交→留痕→入箱）。
 
-        同一时刻只许一个进程/线程在壳里动手，杜绝编号重复、闸后
-        竞态与镜像交错。锁文件常驻 .skill-safety/shell.lock。
+        同一时刻只许一个进程/线程在壳里动手，持锁调用者之间杜绝
+        编号重复、闸后竞态与镜像交错（不持锁的壳外写不在锁的管
+        辖内，其保证口径见模块头 R3-F1）。锁文件常驻
+        .skill-safety/shell.lock。
         """
         self.history_dir.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o644)
@@ -765,9 +795,25 @@ class SkillSafetyShell:
         """推进认可基线：只有 apply / rollback / adopt / 首次 snapshot
         完成时才许调用。先在操作日志落锚点记录、再落 baselines.json
         （R2-F5）：崩溃在中间只会让文件滞后于日志，下次核对按存疑
-        处理，不会静默认账；两边都已是该值时直接返回（幂等）。"""
-        baselines, _ = self._read_baselines()
-        if baselines.get(name) == commit and self._last_baseline_record(name) == commit:
+        处理，不会静默认账；两边都已是该值时直接返回（幂等）。
+
+        落笔前先核一致性（R3-F3）：现存指针与日志最后锚点对不上
+        （锚点已落/指针未落的崩溃中间态、指针被回写、文件缺条目
+        而日志有推进记录），一律先走存疑处置再说，恢复路径也不
+        许在这里把不一致静默补平——与 _baseline_commit 读侧同一
+        口径（日志暂无锚点的旧仓库除外，那是迁移兼容）。"""
+        baselines, file_exists = self._read_baselines()
+        recorded = baselines.get(name)
+        anchor = self._last_baseline_record(name)
+        if recorded is not None and anchor is not None and recorded != anchor:
+            self._baseline_corrupt(
+                f"技能 {name!r} 的基线指针与操作日志最后一次基线推进记录对不上"
+            )
+        if recorded is None and file_exists and anchor is not None:
+            self._baseline_corrupt(
+                f"技能 {name!r} 在 baselines.json 里没有条目，但操作日志里有基线推进记录"
+            )
+        if recorded == commit and anchor == commit:
             return
         self._append_journal(
             {
@@ -778,7 +824,7 @@ class SkillSafetyShell:
                 "timestamp": self._now_iso(),
             }
         )
-        if baselines.get(name) == commit:
+        if recorded == commit:
             return
         baselines[name] = commit
         self.history_dir.mkdir(parents=True, exist_ok=True)
@@ -1115,9 +1161,13 @@ class SkillSafetyShell:
     def recovery_issues(self) -> list[dict]:
         """恢复没能干净处理的操作清单（R2-F3）：结构存疑的意图
         （kind="suspect"）、恢复过程报错且仍未终结的操作
-        （kind="recovery_failed"）。只读查询，不拿锁、不触发恢复
-        本身；返回 [] 表示没有已知恢复问题。操作一旦走到终态
-        （done/aborted/conflict），其旧 recovery_failed 不再列出。"""
+        （kind="recovery_failed"）、目录交换还没恢复完的操作
+        （kind="swap_pending"，R3-F2——不许因为操作被标了别的
+        状态就把未完成交换从清单里抹掉）。只读查询，不拿锁、
+        不触发恢复本身；返回 [] 表示没有已知恢复问题。操作一旦
+        走到终态（done/aborted/conflict），其旧 recovery_failed
+        不再列出；交换恢复完成且操作终结后 swap_pending 自动
+        消项。"""
         issues: list[dict] = []
         ops = {op["op_id"]: op for op in self._read_operations()}
         for op in ops.values():
@@ -1130,6 +1180,25 @@ class SkillSafetyShell:
                         else "",
                         "kind": "suspect",
                         "detail": op.get("issue") or "操作意图结构不完整",
+                    }
+                )
+            swap = op.get("swap")
+            if (
+                op.get("state") not in ("done", "aborted", "conflict", "suspect")
+                and isinstance(swap, dict)
+                and swap.get("phase") not in (None, "done", "rolled_back")
+            ):
+                issues.append(
+                    {
+                        "op_id": op["op_id"],
+                        "skill": op.get("skill")
+                        if isinstance(op.get("skill"), str)
+                        else "",
+                        "kind": "swap_pending",
+                        "detail": (
+                            f"目录交换未完成（阶段 {swap.get('phase')}），"
+                            "技能目录待恢复完成或人工处理"
+                        ),
                     }
                 )
         for raw in self._audit_raw_records():
@@ -1159,8 +1228,10 @@ class SkillSafetyShell:
         状态——技能目录还在，就清掉残留暂存/备份并对齐阶段；
         目录不在（死在改名之间），暂存内容完整等于改后内容就
         完成安装，否则把旧目录换回；暂存与备份都没了，退而用
-        改前提交的内容重建。实在恢复不了就保持原样，交给操作级
-        恢复按 conflict 留痕待人工，不假装恢复成功。"""
+        改前提交的内容重建。实在恢复不了就保持原样：操作保持
+        未终结、经 recovery_issues() 持续可见，待后续入口重试
+        或人工处理（R3-F2），不假装恢复成功、更不许被误标成
+        内容冲突终态。"""
         swap = op["swap"]
         skill_dir = Path(swap["skill_dir"])
         staging_dir = Path(swap["staging_dir"])
@@ -1235,6 +1306,12 @@ class SkillSafetyShell:
         - 两边都对不上（其后又被人动过）：留 operation_conflict 痕，
           标 conflict，留待人工处理，不擅自覆盖。
         单个操作恢复出错不堵住其余操作与本次调用，下次入口再试。
+        例外（R3-F2）：目录交换还没恢复完的操作不许走上面的哈希
+        判定——交换恢复出错、或磁盘实况不凑手没恢复完时，技能
+        目录可能正缺着，拿空目录去比哈希只会误判成内容冲突、
+        一标 conflict 就再也没人重试。保持未终结、留痕，跳过本
+        轮判定，下个持锁入口在故障解除后继续完成恢复；未完成
+        交换经 recovery_issues() 的 swap_pending 持续可见。
         """
         self._repair_journal_tail()
         for op in self._read_operations():
@@ -1250,6 +1327,22 @@ class SkillSafetyShell:
                     self._recover_pending_swap(op)
                 except Exception as exc:  # noqa: BLE001 - 失败要显式留痕，不堵其余恢复
                     self._note_recovery_failure(op, exc)
+                    continue  # 交换未恢复完：不许落进内容冲突判定（R3-F2）
+                fresh = {item["op_id"]: item for item in self._read_operations()}
+                fresh_swap = fresh.get(op["op_id"], {}).get("swap")
+                if isinstance(fresh_swap, dict) and fresh_swap.get("phase") not in (
+                    None,
+                    "done",
+                    "rolled_back",
+                ):
+                    self._note_recovery_failure(
+                        op,
+                        SkillSafetyError(
+                            "目录交换未能恢复完成（磁盘实况不凑手），"
+                            "保持未终结待后续入口重试或人工处理"
+                        ),
+                    )
+                    continue
             issue = self._operation_structure_issue(op)
             if issue is not None:
                 self._mark_operation_suspect(op, issue)
@@ -1258,6 +1351,35 @@ class SkillSafetyShell:
                 self._recover_one(op)
             except Exception as exc:  # noqa: BLE001 - 同上：留痕后继续下一个
                 self._note_recovery_failure(op, exc)
+
+    def _mark_operation_conflict(
+        self, op: dict, reason: str, *, after_commit: str | None = None
+    ) -> None:
+        """把未完成操作标 conflict 留痕待人工（同一操作只留一条痕）。"""
+        op_id = op["op_id"]
+        if not any(
+            raw.get("op_id") == op_id and raw.get("action") == "operation_conflict"
+            for raw in self._audit_raw_records()
+        ):
+            self._append_audit(
+                AuditRecord(
+                    timestamp=self._now_iso(),
+                    date=self._today(),
+                    skill=op["skill"],
+                    action="operation_conflict",
+                    actor=op.get("actor", "shell"),
+                    reason=reason,
+                    files=list(op.get("files") or []),
+                    before_commit=op.get("before_commit"),
+                    after_commit=(
+                        after_commit
+                        if after_commit is not None
+                        else op.get("after_commit")
+                    ),
+                    op_id=op_id,
+                )
+            )
+        self._update_operation(op_id, "conflict", recovered=True)
 
     def _recover_one(self, op: dict) -> None:
         op_id = op["op_id"]
@@ -1282,6 +1404,19 @@ class SkillSafetyShell:
                     after_commit = commits[0] if commits else None
                 self._update_operation(op_id, "committed", after_commit=after_commit)
             if after_commit is not None:
+                # 提交后核对（R3-F4，与正常路径同一标准）：恢复补齐
+                # 的提交内容必须等于操作意图的改后内容。恢复期间
+                # 混进壳外状态的提交不许拿来推进基线、更不许发
+                # 通知——标 conflict 留痕待人工，对账照样报得出。
+                committed_tree = self._tree_at_commit_raw(after_commit, name)
+                if self._tree_hash(committed_tree) != op.get("after_hash"):
+                    self._mark_operation_conflict(
+                        op,
+                        "恢复补齐的镜像提交内容与操作意图的改后内容对不上"
+                        "（疑似恢复期间壳外改动混入提交），未推进基线，留待人工处理",
+                        after_commit=after_commit,
+                    )
+                    return
                 self._set_baseline(name, after_commit)
             if not audited:
                 self._append_audit(
@@ -1324,25 +1459,9 @@ class SkillSafetyShell:
                 )
             self._update_operation(op_id, "aborted", recovered=True)
         else:
-            if not any(
-                raw.get("op_id") == op_id and raw.get("action") == "operation_conflict"
-                for raw in self._audit_raw_records()
-            ):
-                self._append_audit(
-                    AuditRecord(
-                        timestamp=self._now_iso(),
-                        date=self._today(),
-                        skill=name,
-                        action="operation_conflict",
-                        actor=op.get("actor", "shell"),
-                        reason="操作中断后现行内容与改前/改后都对不上，留待人工处理",
-                        files=list(op.get("files") or []),
-                        before_commit=op.get("before_commit"),
-                        after_commit=op.get("after_commit"),
-                        op_id=op_id,
-                    )
-                )
-            self._update_operation(op_id, "conflict", recovered=True)
+            self._mark_operation_conflict(
+                op, "操作中断后现行内容与改前/改后都对不上，留待人工处理"
+            )
 
     # ---------- 防绕行：壳外改动对账 ----------
 

@@ -3,6 +3,7 @@
 # 不联网、不调模型、不产生费用。对应方案追加决定十七的壳四件。
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -1158,3 +1159,188 @@ def test_r2f5_missing_baselines_file_is_migration_not_corruption(root):
     assert result.changed is True
     assert shell.baselines_path.is_file()
     assert shell.detect_external_changes() == {}
+
+
+# ---------- 补修第三轮（R3-F1–F4） ----------
+
+
+def _die_mid_swap_child(tmp_path):
+    """造一个「在目录交换第一次改名后 os._exit(74)」的子进程脚本。"""
+    child = tmp_path / "die_mid_swap.py"
+    child.write_text(
+        textwrap.dedent(
+            """
+            import os
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, sys.argv[3])
+            from skills.safety_shell import SkillSafetyShell
+
+            root = Path(sys.argv[1])
+            content = Path(sys.argv[2]).read_text(encoding="utf-8")
+            shell = SkillSafetyShell(root)
+            real_replace = os.replace
+
+            def dying_replace(src, dst):
+                result = real_replace(src, dst)
+                if Path(src).name == "pdf-tools" and "-old-" in Path(dst).name:
+                    os._exit(74)
+                return result
+
+            os.replace = dying_replace
+            shell.apply_change("pdf-tools", {"SKILL.md": content}, actor="child")
+            """
+        ),
+        encoding="utf-8",
+    )
+    return child
+
+
+# R3-F2：交换恢复时撞上一次临时 IO 故障——不许被误标 conflict
+# 终态埋掉：操作保持未终结、recovery_issues 持续可见（swap_
+# pending），故障解除后下个持锁入口能把恢复做完、清单自动清空
+def test_r3f2_swap_recovery_transient_io_failure_stays_retryable(root, tmp_path):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    v2_path = tmp_path / "skill_v2.md"
+    v2_path.write_text(SKILL_MD_V2, encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+    child = _die_mid_swap_child(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, str(child), str(root), str(v2_path), str(repo_root)],
+        capture_output=True,
+        timeout=120,
+    )
+    assert proc.returncode == 74, proc.stderr.decode("utf-8", "replace")
+    assert not (root / "pdf-tools").exists()  # 残留交换：目录缺失、暂存/备份都在
+
+    reopened = make_shell(root)
+    real_replace = os.replace
+    tripped = {"done": False}
+
+    def flaky_replace(src, dst):
+        if not tripped["done"]:
+            tripped["done"] = True
+            raise OSError("模拟恢复时临时 IO 故障")
+        return real_replace(src, dst)
+
+    os.replace = flaky_replace
+    try:
+        reopened.pending_notifications()  # 第一次恢复尝试：撞故障
+    finally:
+        os.replace = real_replace
+    # 没被误标终态：操作仍未终结，技能目录仍缺着待恢复
+    ops = reopened._read_operations()
+    assert ops and all(
+        op["state"] not in ("done", "aborted", "conflict") for op in ops
+    )
+    assert not (root / "pdf-tools").exists()
+    assert not any(
+        r.action == "operation_conflict" for r in reopened.audit_trail()
+    )
+    # 未完成交换在清单里看得见，不许归零掩盖
+    issues = reopened.recovery_issues()
+    swap_pending = [i for i in issues if i["kind"] == "swap_pending"]
+    assert len(swap_pending) == 1
+    assert swap_pending[0]["skill"] == "pdf-tools"
+    # 故障解除后再进任一持锁入口：恢复完成、通知补齐、清单清空
+    pending = reopened.pending_notifications()
+    assert (root / "pdf-tools" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == SKILL_MD_V2
+    assert len(pending) == 1
+    assert reopened.recovery_issues() == []
+    assert reopened.detect_external_changes() == {}
+
+
+# R3-F3：锚点已落、指针未落的崩溃中间态，且留有未完成操作——
+# 恢复路径不许把指针静默补平：detect 抛存疑、指针保持原样、
+# 原件保全与 baseline_suspect 审计齐全（兑现 letter35 点名契约）
+def test_r3f3_recovery_does_not_wash_baseline_anchor_mismatch(root):
+    shell = make_shell(root)
+    first = shell.apply_change(
+        "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review"
+    )
+    old_pointer = json.loads(shell.baselines_path.read_text(encoding="utf-8"))[
+        "pdf-tools"
+    ]
+    assert old_pointer == first.after_commit
+    real_replace = os.replace
+
+    def fail_baseline_replace(src, dst):
+        if Path(dst) == shell.baselines_path:
+            raise OSError("模拟基线落盘崩溃（锚点已落、指针未落）")
+        return real_replace(src, dst)
+
+    os.replace = fail_baseline_replace
+    try:
+        with pytest.raises(OSError):
+            shell.apply_change("pdf-tools", {"a.txt": "new"}, actor="self-review")
+    finally:
+        os.replace = real_replace
+    # 中间态成立：指针还停在旧提交、留有一个未完成操作
+    assert (
+        json.loads(shell.baselines_path.read_text(encoding="utf-8"))["pdf-tools"]
+        == old_pointer
+    )
+    assert any(
+        op["state"] not in ("done", "aborted", "conflict", "suspect")
+        for op in shell._read_operations()
+    )
+    # 新实例 detect：恢复先行也不能洗平——抛存疑，指针原样不动
+    reopened = make_shell(root)
+    with pytest.raises(SkillSafetyError):
+        reopened.detect_external_changes()
+    assert (
+        json.loads(shell.baselines_path.read_text(encoding="utf-8"))["pdf-tools"]
+        == old_pointer
+    )
+    assert list(shell.history_dir.glob("baselines.corrupt-*.json"))
+    assert any(r.action == "baseline_suspect" for r in reopened.audit_trail())
+
+
+# R3-F4：恢复补镜像那一刻混进壳外写——提交内容与操作意图对不上，
+# 不许推进基线、不许补发通知，标 conflict 留痕，对账照样报得出
+def test_r3f4_recovery_mirror_external_write_not_baselined(root):
+    shell = make_shell(root)
+    snap = shell.snapshot("pdf-tools")
+    original_mirror = shell._mirror_and_commit
+
+    def crash_after_write(name, message):
+        if " change " in message:
+            raise OSError("模拟落盘后镜像崩溃")
+        return original_mirror(name, message)
+
+    shell._mirror_and_commit = crash_after_write
+    with pytest.raises(OSError):
+        shell.apply_change(
+            "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review"
+        )
+    shell._mirror_and_commit = original_mirror
+    # 操作留在未完成态：盘上已是改后内容、没有镜像提交、基线未动
+    assert (
+        json.loads(shell.baselines_path.read_text(encoding="utf-8"))["pdf-tools"]
+        == snap.after_commit
+    )
+
+    def mirror_with_external_write(name, message):
+        _external_edit(root, "z.txt", "EXTERNAL\n")
+        return original_mirror(name, message)
+
+    shell._mirror_and_commit = mirror_with_external_write
+    try:
+        # 恢复跑过：含外写的提交不许被认可，通知也不许补发
+        assert shell.pending_notifications() == []
+    finally:
+        shell._mirror_and_commit = original_mirror
+    assert (
+        json.loads(shell.baselines_path.read_text(encoding="utf-8"))["pdf-tools"]
+        == snap.after_commit
+    )
+    assert any(op["state"] == "conflict" for op in shell._read_operations())
+    assert any(
+        r.action == "operation_conflict" for r in shell.audit_trail("pdf-tools")
+    )
+    # 对账报得出差异：改后的 SKILL.md 与混入的 z.txt 都不在基线里
+    assert shell.detect_external_changes() == {"pdf-tools": ["SKILL.md", "z.txt"]}
