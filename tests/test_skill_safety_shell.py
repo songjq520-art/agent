@@ -2,6 +2,8 @@
 # 全部离线：技能包与历史仓库都在 tmp_path 里现造，git 只操作本地临时仓库，
 # 不联网、不调模型、不产生费用。对应方案追加决定十七的壳四件。
 
+import shutil
+import threading
 from datetime import datetime, timezone, timedelta
 
 import pytest
@@ -94,13 +96,22 @@ def test_snapshot_without_changes_makes_no_new_commit(root):
     assert shell.snapshots("pdf-tools") == [first.after_commit]
 
 
-def test_snapshot_after_edit_creates_second_commit(root):
+def test_snapshot_after_external_edit_does_not_absorb_drift(root):
+    # 契约变更（补修轮 F2）：旧行为是「漂移后快照再拍一个提交、静默
+    # 吸收壳外改动」；新契约是快照永不推进认可基线——已有基线且
+    # 现行内容漂移时，快照直接拒绝，detect 照样报得出来，只有
+    # adopt 能认账。原 test_snapshot_after_edit_creates_second_commit
+    # 编码的正是旧行为，已按新契约改写为本条。
     shell = make_shell(root)
     shell.snapshot("pdf-tools")
     (root / "pdf-tools" / "scripts" / "run.py").write_text("print('v2')\n", encoding="utf-8")
-    result = shell.snapshot("pdf-tools")
-    assert result.changed is True
-    assert len(shell.snapshots("pdf-tools")) == 2
+    with pytest.raises(SkillSafetyError):
+        shell.snapshot("pdf-tools")
+    assert len(shell.snapshots("pdf-tools")) == 1  # 没借快照之名落新基线
+    assert shell.detect_external_changes() == {"pdf-tools": ["scripts/run.py"]}
+    # 认账之后基线推进，快照恢复正常（无变化即静默）
+    shell.adopt_external_changes("pdf-tools", actor="boos")
+    assert shell.snapshot("pdf-tools").changed is False
 
 
 def test_snapshot_missing_skill_raises(root):
@@ -659,3 +670,244 @@ def test_binary_file_bytes_never_normalized(tmp_path):
     shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
     # 整体落盘后二进制仍逐字节原样
     assert (tmp_path / "pdf-tools" / "assets" / "pic.bin").read_bytes() == blob
+
+
+# ---------- 补修轮回归（贵妃 letter33 复查 F1–F11 的反向断言） ----------
+# 每条对应报告第五节复验清单的一项：旧代码下这些断言应当失败，
+# 修好后必须全过。
+
+
+# F1：路径越界——反斜杠/盘符/绝对路径一律拒绝，且技能外不落任何文件
+def test_f1_backslash_and_drive_paths_rejected_no_escape(root):
+    shell = make_shell(root)
+    for bad in (r"..\escape.txt", r"sub\evil.txt", r"C:\evil.txt", "/abs.txt", "a//b.txt"):
+        with pytest.raises(SkillSafetyError):
+            shell.apply_change("pdf-tools", {bad: "x"}, actor="self-review")
+    assert not (root / "escape.txt").exists()
+    assert not (root / "pdf-tools" / "sub").exists()
+    assert shell.snapshots("pdf-tools") == []
+    assert shell.audit_trail("pdf-tools") == []
+
+
+def test_f1_skill_name_with_path_shapes_rejected(root):
+    shell = make_shell(root)
+    for bad_name in (r"..\evil", "a/b", r"a\b", "..", ".hidden"):
+        with pytest.raises(SkillSafetyError):
+            shell.snapshot(bad_name)
+        with pytest.raises(SkillSafetyError):
+            shell.apply_change(bad_name, {"SKILL.md": SKILL_MD_V1}, actor="x")
+
+
+# F3：adopt 必须过保护闸——名单保护的技能认账被拦并留 blocked 痕
+def test_f3_adopt_protected_by_name_blocked_and_audited(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    _external_edit(root, "scripts/run.py", "print('hacked')\n")
+    guarded = make_shell(root, protected_names={"pdf-tools"})
+    with pytest.raises(ProtectedSkillError):
+        guarded.adopt_external_changes("pdf-tools", actor="any")
+    blocked = [r for r in guarded.audit_trail("pdf-tools") if r.action == "blocked"]
+    assert len(blocked) == 1
+    # 基线没被认账推进：对账照样报、写闸照样拦
+    assert guarded.detect_external_changes() == {"pdf-tools": ["scripts/run.py"]}
+    with pytest.raises(ProtectedSkillError):
+        guarded.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="x")
+
+
+def test_f3_adopt_frontmatter_protected_after_marker_removed_still_blocked(root):
+    # 保护以基线判定：壳外把 frontmatter 的 protected 标记删掉，
+    # 保护不失效，adopt 照样被拦
+    make_skill(root, "core-rules", PROTECTED_SKILL_MD)
+    shell = make_shell(root)
+    shell.snapshot("core-rules")
+    stripped = PROTECTED_SKILL_MD.replace('  protected: "true"\n', "")
+    (root / "core-rules" / "SKILL.md").write_text(stripped, encoding="utf-8")
+    assert shell.is_protected("core-rules") is True
+    with pytest.raises(ProtectedSkillError):
+        shell.adopt_external_changes("core-rules", actor="any")
+    assert shell.detect_external_changes("core-rules") == {"core-rules": ["SKILL.md"]}
+
+
+def test_f3_adopt_rejects_broken_skill_md(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    (root / "pdf-tools" / "SKILL.md").write_text(
+        "---\nname: pdf-tools\n---\n\n正文\n", encoding="utf-8"
+    )  # 缺 description，格式不合法
+    with pytest.raises(SkillSafetyError):
+        shell.adopt_external_changes("pdf-tools", actor="boos")
+    # 没认账：对账照样报得出来
+    assert shell.detect_external_changes() == {"pdf-tools": ["SKILL.md"]}
+
+
+# F4：通知入箱失败后，改动已落盘——下个入口恢复补齐，不许永久缺失
+def test_f4_failed_enqueue_recovers_notification_on_next_call(root):
+    shell = make_shell(root)
+    original = shell._enqueue_notification
+
+    def boom(*args, **kwargs):
+        raise OSError("模拟入箱崩溃")
+
+    shell._enqueue_notification = boom
+    with pytest.raises(OSError):
+        shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    # 改动确实落盘了
+    assert "第二步" in (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8")
+    shell._enqueue_notification = original
+    # 下个入口先恢复：通知补进待发箱、审计恰好一条 change
+    pending = shell.pending_notifications()
+    assert len(pending) == 1
+    assert pending[0].action == "change"
+    assert "pdf-tools" in pending[0].notification
+    changes = [r for r in shell.audit_trail("pdf-tools") if r.action == "change"]
+    assert len(changes) == 1
+    # 重试同一改动是空改，且不重复产生通知
+    retry = shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    assert retry.changed is False
+    assert len(shell.pending_notifications()) == 1
+    # 基线已随恢复推进：对账干净
+    assert shell.detect_external_changes() == {}
+
+
+# F5：outbox 尾行半行先隔离保全，下一条通知不被粘连吞掉
+def test_f5_truncated_outbox_tail_does_not_swallow_next_notification(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    first = shell.pending_notifications()[0]
+    assert shell.ack_notifications(first.id) == 1
+    with shell.outbox_path.open("a", encoding="utf-8") as handle:
+        handle.write('{"id":2,')  # 崩溃半行，无换行结尾
+    shell.rollback("pdf-tools", actor="self-review")
+    pending = shell.pending_notifications()
+    assert len(pending) == 1
+    assert pending[0].action == "rollback"
+    # 坏行原文被保全到隔离文件，且留了审计
+    assert '{"id":2,' in shell.quarantine_path.read_text(encoding="utf-8")
+    assert any(r.action == "outbox_quarantine" for r in shell.audit_trail())
+
+
+def test_f5_outbox_issues_reports_corrupt_lines(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    with shell.outbox_path.open("a", encoding="utf-8") as handle:
+        handle.write("this is not json\n")
+    assert shell.outbox_issues() == ["this is not json"]
+    # 坏行不堵死正常待发读取
+    assert len(shell.pending_notifications()) == 1
+
+
+# F6：并发调用编号唯一、ack 不误吞
+def test_f6_concurrent_changes_get_unique_notification_ids(root):
+    make_skill(root, "note-taker", SKILL_MD_V1.replace("pdf-tools", "note-taker"))
+    shell_a = make_shell(root)
+    shell_b = make_shell(root)
+    barrier = threading.Barrier(2)
+    errors = []
+
+    def work(shell, name, md):
+        try:
+            barrier.wait(timeout=10)
+            shell.apply_change(name, {"SKILL.md": md}, actor="self-review")
+        except Exception as exc:  # noqa: BLE001 - 收齐线程异常统一断言
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=work, args=(shell_a, "pdf-tools", SKILL_MD_V2)),
+        threading.Thread(
+            target=work,
+            args=(shell_b, "note-taker", SKILL_MD_V2.replace("pdf-tools", "note-taker")),
+        ),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=30)
+    assert errors == []
+    pending = shell_a.pending_notifications()
+    assert len(pending) == 2
+    assert sorted(e.id for e in pending) == [1, 2]  # 编号唯一、不重复
+    # 确认一条只确认一条，不误吞另一条
+    assert shell_a.ack_notifications(1) == 1
+    rest = shell_a.pending_notifications()
+    assert len(rest) == 1 and rest[0].id == 2
+
+
+# F7：整树路径冲突在落盘前拒绝，现行内容一字不动、无留痕
+def test_f7_tree_conflict_rejected_before_writing(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"a.txt": "old"}, actor="self-review")
+    commits_before = shell.snapshots("pdf-tools")
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change(
+            "pdf-tools",
+            {"a.txt": "new", "a.txt/child": "x"},
+            actor="self-review",
+        )
+    assert (root / "pdf-tools" / "a.txt").read_text(encoding="utf-8") == "old"
+    assert shell.snapshots("pdf-tools") == commits_before
+    assert len(shell.audit_trail("pdf-tools")) == 1  # 只有第一次成功的 change
+
+
+# F8：中文文件名——快照后无假外改，回滚不漏文件
+def test_f8_chinese_filename_no_false_drift_and_rollback_keeps_it(tmp_path):
+    make_skill(
+        tmp_path,
+        "pdf-tools",
+        SKILL_MD_V1,
+        extra_files={"备注.md": "中文备注 v1\n"},
+    )
+    shell = make_shell(tmp_path)
+    shell.snapshot("pdf-tools")
+    assert shell.detect_external_changes() == {}  # 不许把中文名报成假外改
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    assert shell.detect_external_changes() == {}
+    shell.rollback("pdf-tools", actor="self-review")
+    assert (tmp_path / "pdf-tools" / "备注.md").read_text(encoding="utf-8") == "中文备注 v1\n"
+    assert shell.detect_external_changes() == {}
+
+
+# F9：含 NUL 的「可解码二进制」逐字节保全，不被 LF 归一化动字节
+def test_f9_nul_binary_preserved_byte_for_byte(tmp_path):
+    blob = b"\x00payload\r\n"
+    make_skill_bytes(
+        tmp_path,
+        "pdf-tools",
+        SKILL_MD_V1.encode("utf-8"),
+        extra_bytes={"assets/asset.bin": blob},
+    )
+    shell = make_shell(tmp_path)
+    shell.snapshot("pdf-tools")
+    assert shell.snapshot("pdf-tools").changed is False
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    assert (tmp_path / "pdf-tools" / "assets" / "asset.bin").read_bytes() == blob
+    assert shell.detect_external_changes() == {}
+
+
+# F10：ack 水位损坏从严——超界/布尔水位一律不算数，全部重新待确认
+def test_f10_ack_watermark_beyond_max_ignored(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    shell.ack_path.write_text('{"acked_through": 999}', encoding="utf-8")
+    pending = shell.pending_notifications()
+    assert len(pending) == 1  # 坏水位没把现有通知吞掉
+    shell.rollback("pdf-tools", actor="self-review")
+    assert len(shell.pending_notifications()) == 2  # 也没预确认未来通知
+
+
+def test_f10_ack_watermark_bool_ignored_and_evidence_kept(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    shell.ack_path.write_text('{"acked_through": true}', encoding="utf-8")
+    assert len(shell.pending_notifications()) == 1  # True 不许被 int() 成 1
+    evidence = list(shell.history_dir.glob("notification_ack.corrupt-*.json"))
+    assert len(evidence) == 1
+    assert any(r.action == "ack_reset" for r in shell.audit_trail())
+
+
+# F11：全量 detect 的技能全集来自 git 历史——镜像工作目录没了也漏不掉
+def test_f11_detect_all_uses_git_history_not_mirror_workdir(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    shutil.rmtree(shell.repo_dir / "pdf-tools")  # 镜像工作目录被清掉
+    _external_edit(root, "scripts/run.py", "print('hacked')\n")
+    assert shell.detect_external_changes() == {"pdf-tools": ["scripts/run.py"]}
