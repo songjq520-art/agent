@@ -1,0 +1,381 @@
+# tests/test_skill_safety_shell.py（技能自改安全壳：快照/回滚/留痕/通知/保护名单）
+# 全部离线：技能包与历史仓库都在 tmp_path 里现造，git 只操作本地临时仓库，
+# 不联网、不调模型、不产生费用。对应方案追加决定十七的壳四件。
+
+from datetime import datetime, timezone, timedelta
+
+import pytest
+
+from skills.registry import SkillRegistry
+from skills.safety_shell import (
+    ProtectedSkillError,
+    SkillSafetyError,
+    SkillSafetyShell,
+)
+
+FIXED_NOW = datetime(2026, 12, 1, 10, 30, 0, tzinfo=timezone(timedelta(hours=8)))
+
+SKILL_MD_V1 = """---
+name: pdf-tools
+description: 处理 PDF 文件：合并、拆分、提取文字。用户提到 PDF 时使用。
+---
+
+# PDF 工具
+
+第一步：先确认合并还是拆分。
+"""
+
+SKILL_MD_V2 = """---
+name: pdf-tools
+description: 处理 PDF 文件：合并、拆分、提取文字。用户提到 PDF 时使用。
+---
+
+# PDF 工具
+
+第一步：先确认合并还是拆分。
+第二步：改完以后回读校验页数。
+"""
+
+PROTECTED_SKILL_MD = """---
+name: core-rules
+description: 核心规矩技能，永不自改。
+metadata:
+  protected: "true"
+---
+
+# 核心规矩
+"""
+
+
+def make_skill(root, dir_name, content, extra_files=None):
+    skill_dir = root / dir_name
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(content, encoding="utf-8")
+    for rel, text in (extra_files or {}).items():
+        target = skill_dir / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+    return skill_dir
+
+
+def make_shell(root, **kwargs):
+    kwargs.setdefault("now_fn", lambda: FIXED_NOW)
+    return SkillSafetyShell(root, **kwargs)
+
+
+@pytest.fixture()
+def root(tmp_path):
+    make_skill(
+        tmp_path,
+        "pdf-tools",
+        SKILL_MD_V1,
+        extra_files={"scripts/run.py": "print('v1')\n", "references/notes.md": "备注 v1\n"},
+    )
+    return tmp_path
+
+
+# ---------- ① 快照：改前备份、有变化才提交 ----------
+
+
+def test_snapshot_creates_first_commit(root):
+    shell = make_shell(root)
+    result = shell.snapshot("pdf-tools", reason="首次备份")
+    assert result.changed is True
+    assert result.after_commit
+    assert shell.snapshots("pdf-tools") == [result.after_commit]
+
+
+def test_snapshot_without_changes_makes_no_new_commit(root):
+    shell = make_shell(root)
+    first = shell.snapshot("pdf-tools")
+    second = shell.snapshot("pdf-tools")
+    assert second.changed is False
+    assert second.after_commit is None
+    assert shell.snapshots("pdf-tools") == [first.after_commit]
+
+
+def test_snapshot_after_edit_creates_second_commit(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    (root / "pdf-tools" / "scripts" / "run.py").write_text("print('v2')\n", encoding="utf-8")
+    result = shell.snapshot("pdf-tools")
+    assert result.changed is True
+    assert len(shell.snapshots("pdf-tools")) == 2
+
+
+def test_snapshot_missing_skill_raises(root):
+    shell = make_shell(root)
+    with pytest.raises(SkillSafetyError):
+        shell.snapshot("no-such-skill")
+
+
+def test_snapshot_ignores_pycache(root):
+    skill_dir = root / "pdf-tools"
+    cache = skill_dir / "__pycache__"
+    cache.mkdir()
+    (cache / "run.cpython-312.pyc").write_bytes(b"\x00\x01")
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    (cache / "run.cpython-312.pyc").write_bytes(b"\x02\x03")
+    result = shell.snapshot("pdf-tools")
+    assert result.changed is False  # 只有缓存变了，不算技能内容变化
+
+
+# ---------- ③+② 自改：真改才提交、留痕、产一行通知 ----------
+
+
+def test_apply_change_writes_commits_audits_and_notifies(root):
+    shell = make_shell(root)
+    result = shell.apply_change(
+        "pdf-tools",
+        {"SKILL.md": SKILL_MD_V2},
+        actor="self-review",
+        reason="复盘后补一步校验",
+    )
+    assert result.changed is True
+    assert result.before_commit and result.after_commit
+    assert result.before_commit != result.after_commit
+    assert result.files == ["SKILL.md"]
+    # 通知恰好一行，点名技能与日期
+    assert result.notification is not None
+    assert "\n" not in result.notification
+    assert "pdf-tools" in result.notification
+    assert "2026-12-01" in result.notification
+    # 落盘内容已变
+    assert "第二步" in (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8")
+    # 留痕一条，字段齐全
+    trail = shell.audit_trail("pdf-tools")
+    assert len(trail) == 1
+    record = trail[0]
+    assert record.action == "change"
+    assert record.date == "2026-12-01"
+    assert record.actor == "self-review"
+    assert record.reason == "复盘后补一步校验"
+    assert record.files == ["SKILL.md"]
+    assert record.before_commit == result.before_commit
+    assert record.after_commit == result.after_commit
+
+
+def test_apply_change_add_and_delete_files(root):
+    shell = make_shell(root)
+    result = shell.apply_change(
+        "pdf-tools",
+        {"scripts/run.py": None, "scripts/new.py": "print('new')\n"},
+        actor="self-review",
+    )
+    assert result.changed is True
+    assert result.files == ["scripts/new.py", "scripts/run.py"]
+    assert not (root / "pdf-tools" / "scripts" / "run.py").exists()
+    assert (root / "pdf-tools" / "scripts" / "new.py").read_text(encoding="utf-8") == "print('new')\n"
+
+
+def test_apply_change_noop_is_silent(root):
+    shell = make_shell(root)
+    result = shell.apply_change(
+        "pdf-tools", {"SKILL.md": SKILL_MD_V1}, actor="self-review"
+    )
+    assert result.changed is False
+    assert result.notification is None
+    assert shell.snapshots("pdf-tools") == []  # 没提交
+    assert shell.audit_trail("pdf-tools") == []  # 没留痕
+
+
+def test_apply_change_empty_changes_is_silent(root):
+    shell = make_shell(root)
+    result = shell.apply_change("pdf-tools", {}, actor="self-review")
+    assert result.changed is False
+    assert result.notification is None
+
+
+def test_apply_change_invalid_skill_md_rejected_before_writing(root):
+    shell = make_shell(root)
+    bad = "---\nname: pdf-tools\n---\n\n正文\n"  # 缺 description
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change("pdf-tools", {"SKILL.md": bad}, actor="self-review")
+    # 磁盘原样、没有提交、没有留痕
+    assert (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD_V1
+    assert shell.snapshots("pdf-tools") == []
+    assert shell.audit_trail("pdf-tools") == []
+
+
+def test_apply_change_cannot_rename_skill(root):
+    shell = make_shell(root)
+    renamed = SKILL_MD_V2.replace("name: pdf-tools", "name: other-name")
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change("pdf-tools", {"SKILL.md": renamed}, actor="self-review")
+    assert (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD_V1
+
+
+def test_apply_change_cannot_delete_skill_md(root):
+    shell = make_shell(root)
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change("pdf-tools", {"SKILL.md": None}, actor="self-review")
+
+
+def test_apply_change_path_traversal_rejected(root):
+    shell = make_shell(root)
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change(
+            "pdf-tools", {"../evil.md": "x"}, actor="self-review"
+        )
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change(
+            "pdf-tools", {"/abs/path.md": "x"}, actor="self-review"
+        )
+    assert not (root / "evil.md").exists()
+
+
+def test_apply_change_missing_skill_raises(root):
+    shell = make_shell(root)
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change("ghost", {"SKILL.md": SKILL_MD_V1}, actor="self-review")
+
+
+# ---------- ④ 保护名单：写路径硬拦、拦下留痕 ----------
+
+
+def test_protected_by_configured_name_blocked_and_audited(root):
+    shell = make_shell(root, protected_names={"pdf-tools"})
+    assert shell.is_protected("pdf-tools") is True
+    with pytest.raises(ProtectedSkillError):
+        shell.apply_change(
+            "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review", reason="试改"
+        )
+    assert (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD_V1
+    trail = shell.audit_trail("pdf-tools")
+    assert len(trail) == 1
+    assert trail[0].action == "blocked"
+
+
+def test_protected_by_frontmatter_marker_blocked(root):
+    make_skill(root, "core-rules", PROTECTED_SKILL_MD)
+    shell = make_shell(root)  # 名单里没传 core-rules，靠自带标记拦
+    assert shell.is_protected("core-rules") is True
+    changed = PROTECTED_SKILL_MD.replace("核心规矩", "被改的规矩")
+    with pytest.raises(ProtectedSkillError):
+        shell.apply_change("core-rules", {"SKILL.md": changed}, actor="self-review")
+
+
+def test_protected_skill_can_still_be_snapshotted(root):
+    # 保护拦的是「改」，不是「备」：快照是只读备份，允许。
+    shell = make_shell(root, protected_names={"pdf-tools"})
+    result = shell.snapshot("pdf-tools")
+    assert result.changed is True
+
+
+def test_protected_rollback_blocked(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    guarded = make_shell(root, protected_names={"pdf-tools"})
+    with pytest.raises(ProtectedSkillError):
+        guarded.rollback("pdf-tools", actor="self-review")
+
+
+# ---------- ① 回滚：恢复旧版、作为新提交落账 ----------
+
+
+def test_rollback_restores_previous_version(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    result = shell.rollback("pdf-tools", actor="self-review", reason="改坏了，退回")
+    assert result.changed is True
+    assert result.notification is not None and "\n" not in result.notification
+    assert (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD_V1
+    # 历史只追加：快照 + 改后 + 回滚，共 3 个提交
+    assert len(shell.snapshots("pdf-tools")) == 3
+    actions = [r.action for r in shell.audit_trail("pdf-tools")]
+    assert actions == ["change", "rollback"]
+
+
+def test_rollback_restores_deleted_and_removes_added_files(root):
+    shell = make_shell(root)
+    shell.apply_change(
+        "pdf-tools",
+        {"scripts/run.py": None, "scripts/new.py": "print('new')\n"},
+        actor="self-review",
+    )
+    shell.rollback("pdf-tools", actor="self-review")
+    assert (root / "pdf-tools" / "scripts" / "run.py").read_text(encoding="utf-8") == "print('v1')\n"
+    assert not (root / "pdf-tools" / "scripts" / "new.py").exists()
+
+
+def test_rollback_to_explicit_commit(root):
+    shell = make_shell(root)
+    first = shell.snapshot("pdf-tools")
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    result = shell.rollback("pdf-tools", actor="self-review", to_commit=first.after_commit)
+    assert result.changed is True
+    assert (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD_V1
+
+
+def test_rollback_without_previous_version_raises(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    with pytest.raises(SkillSafetyError):
+        shell.rollback("pdf-tools", actor="self-review")
+
+
+def test_rollback_to_explicit_change_commit(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    back = shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V1}, actor="self-review")
+    # back.before_commit 是改回 V1 之前那一刻（V2 内容）的提交，
+    # 显式回滚到它，应当真把内容变回 V2。
+    result = shell.rollback(
+        "pdf-tools", actor="self-review", to_commit=back.before_commit
+    )
+    assert result.changed is True
+    assert (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD_V2
+
+
+def test_rollback_to_same_content_commit_is_noop(root):
+    shell = make_shell(root)
+    snap = shell.snapshot("pdf-tools")  # V1 提交
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    shell.rollback("pdf-tools", actor="self-review")  # 回到 V1（默认上一个版本）
+    # 现状已是 V1，再显式回滚到 V1 的提交 → 无差异、静默
+    result = shell.rollback("pdf-tools", actor="self-review", to_commit=snap.after_commit)
+    assert result.changed is False
+    assert result.notification is None
+
+
+def test_rollback_unknown_commit_raises(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    with pytest.raises(SkillSafetyError):
+        shell.rollback("pdf-tools", actor="self-review", to_commit="0" * 40)
+
+
+# ---------- 留痕与衔接 ----------
+
+
+def test_audit_trail_filters_by_skill(root):
+    make_skill(root, "note-taker", SKILL_MD_V1.replace("pdf-tools", "note-taker"))
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="a")
+    shell.apply_change(
+        "note-taker",
+        {"SKILL.md": SKILL_MD_V2.replace("pdf-tools", "note-taker")},
+        actor="a",
+    )
+    assert len(shell.audit_trail()) == 2
+    assert len(shell.audit_trail("pdf-tools")) == 1
+    assert shell.audit_trail("note-taker")[0].skill == "note-taker"
+
+
+def test_history_dir_not_discovered_as_skill(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    registry = SkillRegistry()
+    entries = registry.discover(root)
+    assert [e.name for e in entries] == ["pdf-tools"]
+
+
+def test_registry_activate_sees_new_body_after_change(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    registry = SkillRegistry()
+    registry.discover(root)
+    loaded = registry.activate("pdf-tools")
+    assert "第二步" in loaded.body
