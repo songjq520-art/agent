@@ -37,14 +37,19 @@
 #     「..」、Windows 保留名与尾点/尾空格等跨平台危险形状；技能
 #     目录若是符号链接且指向根目录之外，拒绝操作；技能内部出现
 #     符号链接同样拒绝（不跟随）。
-#   - 全程跨进程文件锁（F6）：每个公开写/读状态入口先拿
-#     .skill-safety/shell.lock（flock / msvcrt），「基线核验→写
-#     现行→提交镜像→写审计→通知入箱」全程串行，通知编号在锁内
-#     分配，不会重复；ack 水位也在锁内原子单调更新。
+#   - 全程跨进程文件锁（F6）：持锁的公开入口——snapshot /
+#     detect_external_changes / adopt_external_changes /
+#     apply_change / rollback / pending_notifications /
+#     ack_notifications——先拿 .skill-safety/shell.lock（flock /
+#     msvcrt），「基线核验→写现行→提交镜像→写审计→通知入箱」
+#     全程串行，通知编号在锁内分配，不会重复；ack 水位也在锁
+#     内原子单调更新。只读查询入口（snapshots / audit_trail /
+#     is_protected / outbox_issues / recovery_issues）不拿锁、
+#     不触发恢复，读到的是最近一次落盘状态（R2 报告 5.8 口径）。
 #   - 操作日志与中断恢复（F4）：apply / rollback / adopt 动手前先
 #     在 operations.jsonl 落一条操作意图（op_id、改前/改后内容
 #     哈希、通知原文）；任一步失败，操作保持未完成状态，下一个
-#     公开入口会先恢复：改动已落盘的补齐镜像提交、审计与通知，
+#     持锁写入口会先恢复：改动已落盘的补齐镜像提交、审计与通知，
 #     没落盘的留 operation_failed 痕并作废——不许出现「已改但
 #     通知永久缺失」。
 #   - 落盘原子化（F7）：写盘前对整个目标文件树做完整预检（路径
@@ -66,6 +71,30 @@
 #   - 全量对账枚举走 git 历史（F11）：detect 不传技能名时，受管
 #     技能全集从全部历史提交的顶层目录枚举，不以镜像工作目录
 #     为准——镜像目录缺失也漏不掉有历史的技能。
+# 补修第二轮（2026-12-01，针对贵妃第二轮复验 R2-F1–R2-F5）：
+#   - 同一认可内容贯穿核验→构建→提交（R2-F1）：guard 返回它核验
+#     当刻的现行内容，构建只用这份基准；落盘前复核现行与基准
+#     一致、落盘后复核与目标一致、镜像提交后核对提交内容与基准 /
+#     目标一致，任一处对不上就明确拒绝＋留痕，不静默认账。要说清
+#     的边界：壳锁管不住不持锁的任意外写，物理上拦不住别人在核验
+#     后、落盘前改文件——本壳保证的是竞态必被检出并拒绝，不宣称
+#     能阻止外写本身。
+#   - 操作日志同标准修尾＋结构核对（R2-F3）：operations.jsonl
+#     追加前与待发箱一样修尾（坏尾保全到 operations.corrupt.log、
+#     隔离、留审计）；恢复时先核对意图结构（skill / action / 改前
+#     改后哈希 / 文件清单 / 通知原文缺一不可），残缺的显式标
+#     suspect；恢复出错留 recovery_failed 审计、不再静默吞，
+#     suspect 与未恢复项可经 recovery_issues() 查到。
+#   - 目录交换可跨进程恢复（R2-F4）：交换阶段与暂存 / 备份路径
+#     随操作日志落盘；进程猝死在两次改名之间，新实例先按记录与
+#     磁盘实况把交换完成或回滚，技能目录不会凭空消失。
+#   - 基线记录从严（R2-F5）：baselines.json 存在但形状坏、指针
+#     指向不存在的提交、或与操作日志里最后一次基线推进记录对
+#     不上，一律按存疑处置——保全原件、留 baseline_suspect
+#     审计、拒绝操作；只有文件整体不存在才按首次 / 迁移兼容。
+#     基线每次推进同步在 operations.jsonl 留锚点记录供核对。
+#     同样说清：这防的是损坏与误指，不抵御能任意篡改本机全部
+#     状态文件的攻击者——那种可信锚不在本壳职责内。
 # 边界（不推翻决定九、十四）：本模块只做壳本身——不接聊天 / 主流程，
 #   不实现「自生成技能自动转正」，第一批技能仍须人工点头转正；
 #   apply_change 是以后放权自动改时预留的唯一写入口，本块不接调用方。
@@ -97,7 +126,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Callable, Iterable
+from typing import Callable, Iterable, NoReturn
 
 from skills.skill_format import SkillFormatError, load_skill_md, parse_skill_md
 
@@ -160,7 +189,7 @@ class AuditRecord:
     timestamp: str  # ISO 8601，北京时间
     date: str  # YYYY-MM-DD，北京时间，按日期查留痕用
     skill: str
-    action: str  # "change" | "rollback" | "blocked" | "external_change" | "adopt_external" | "operation_failed" | "operation_conflict" | "outbox_quarantine" | "ack_reset"
+    action: str  # "change" | "rollback" | "blocked" | "external_change" | "adopt_external" | "operation_failed" | "operation_conflict" | "outbox_quarantine" | "journal_quarantine" | "operation_suspect" | "recovery_failed" | "baseline_suspect" | "ack_reset"
     actor: str
     reason: str
     files: list[str] = field(default_factory=list)
@@ -266,6 +295,7 @@ class SkillSafetyShell:
         self.journal_path = self.history_dir / "operations.jsonl"
         self.lock_path = self.history_dir / "shell.lock"
         self.quarantine_path = self.history_dir / "notification_outbox.corrupt.log"
+        self.journal_quarantine_path = self.history_dir / "operations.corrupt.log"
         self._now_fn = now_fn or (lambda: datetime.now(SHANGHAI_TZ))
 
     # ---------- 跨进程文件锁（F6） ----------
@@ -415,20 +445,64 @@ class SkillSafetyShell:
                         f"与 {rel!r} 并存，未落盘"
                     )
 
-    def _write_tree(self, name: str, tree: dict[str, bytes]) -> None:
+    @staticmethod
+    def _read_dir_tree(base: Path) -> dict[str, bytes]:
+        """读任意目录的内容映射（与 _read_tree 同口径：跳过缓存、
+        文本归一化），供暂存目录回读校验与交换恢复比对哈希用。"""
+        tree: dict[str, bytes] = {}
+        if not base.is_dir():
+            return tree
+        for item in sorted(base.rglob("*")):
+            if not item.is_file():
+                continue
+            rel = PurePosixPath(item.relative_to(base).as_posix())
+            if _is_ignored(rel):
+                continue
+            tree[rel.as_posix()] = _normalize_text_bytes(item.read_bytes())
+        return tree
+
+    def _record_swap(
+        self,
+        op_id: str,
+        state: str,
+        *,
+        phase: str,
+        skill_dir: Path,
+        staging_dir: Path,
+        backup_dir: Path,
+    ) -> None:
+        """把目录交换的阶段与三方路径落进操作日志（R2-F4）：进程
+        猝死后，新实例靠这条记录知道暂存/备份目录在哪、交换走到
+        哪一步，才能把交换完成或回滚。"""
+        self._update_operation(
+            op_id,
+            state,
+            swap={
+                "phase": phase,
+                "skill_dir": str(skill_dir),
+                "staging_dir": str(staging_dir),
+                "backup_dir": str(backup_dir),
+            },
+        )
+
+    def _write_tree(self, name: str, tree: dict[str, bytes], *, op_id: str = "") -> None:
         """把内存映射整体落盘（F7）：暂存目录完整构建＋回读校验后整目录交换。
 
         先预检整树，再在 .skill-safety/staging/ 里把目标内容全建好、
         逐字节回读核对，最后用两次改名把新目录换到位、旧目录删掉；
         中途失败自动把旧目录换回，现行目录不会停在部分修改状态。
         缓存文件（__pycache__ 等）不属于技能内容，从旧目录原样带过去。
+        交换协议（R2-F4）：传了 op_id 时，每个交换阶段连同暂存/
+        备份路径先落进操作日志再往下走；进程在两次改名之间猝死，
+        下一个实例靠日志记录把交换完成或回滚（见 _recover_pending_swap），
+        技能目录不会凭空消失、暂存目录不会无人认领。
         """
         self._validate_tree_paths(tree)
         skill_dir = self._checked_skill_dir(name)
         staging_base = self.root / HISTORY_DIR_NAME / "staging"
         staging_base.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=staging_base))
-        backup: Path | None = None
+        backup = staging_base / f"{name}-old-{uuid.uuid4().hex[:12]}"
         try:
             for rel_posix, data in tree.items():
                 target = staging.joinpath(*PurePosixPath(rel_posix).parts)
@@ -450,24 +524,60 @@ class SkillSafetyShell:
                         staged[rel.as_posix()] = item.read_bytes()
             if staged != tree:
                 raise SkillSafetyError(f"技能 {name!r} 暂存构建回读校验不过，未落盘")
+            if op_id:
+                self._record_swap(
+                    op_id,
+                    "prepared",
+                    phase="staged",
+                    skill_dir=skill_dir,
+                    staging_dir=staging,
+                    backup_dir=backup,
+                )
+            moved_old = False
             if skill_dir.exists() or skill_dir.is_symlink():
-                backup = Path(tempfile.mkdtemp(prefix=f"{name}-old-", dir=staging_base))
-                backup.rmdir()
                 os.replace(skill_dir, backup)
+                moved_old = True
+                if op_id:
+                    self._record_swap(
+                        op_id,
+                        "prepared",
+                        phase="old_moved",
+                        skill_dir=skill_dir,
+                        staging_dir=staging,
+                        backup_dir=backup,
+                    )
             try:
                 os.replace(staging, skill_dir)
             except OSError:
-                if backup is not None and backup.exists():
+                if moved_old and backup.exists():
                     os.replace(backup, skill_dir)
-                    backup = None
+                    moved_old = False
                 raise
-            if backup is not None:
+            if op_id:
+                self._record_swap(
+                    op_id,
+                    "prepared",
+                    phase="installed",
+                    skill_dir=skill_dir,
+                    staging_dir=staging,
+                    backup_dir=backup,
+                )
+            if moved_old and backup.exists():
                 shutil.rmtree(backup, ignore_errors=True)
-                backup = None
+                moved_old = False
+            if op_id:
+                self._record_swap(
+                    op_id,
+                    "prepared",
+                    phase="done",
+                    skill_dir=skill_dir,
+                    staging_dir=staging,
+                    backup_dir=backup,
+                )
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
-            if backup is not None and backup.exists() and not skill_dir.exists():
+            if backup.exists() and not skill_dir.exists():
                 os.replace(backup, skill_dir)
 
     # ---------- git 历史仓库 ----------
@@ -572,22 +682,102 @@ class SkillSafetyShell:
 
     # ---------- 已认可基线（F2：与备份快照分离） ----------
 
-    def _read_baselines(self) -> dict[str, str]:
+    def _read_baselines(self) -> tuple[dict[str, str], bool]:
+        """读 baselines.json 并严格校验形状（R2-F5），返回（内容，文件是否存在）。
+
+        文件整体不存在＝从未有基线文件（首次/迁移），返回空 dict；
+        文件存在但 JSON 坏、不是对象、值不是非空字符串，一律按
+        损坏存疑处置（_baseline_corrupt：保全原件、留审计、抛错），
+        绝不静默当空、更不静默退回最新提交当认可基线。
+        """
+        if not self.baselines_path.is_file():
+            return {}, False
+        text = self.baselines_path.read_bytes().decode("utf-8", "replace")
         try:
-            raw = json.loads(self.baselines_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
-        if not isinstance(raw, dict):
-            return {}
-        return {
-            str(key): value
+            raw = json.loads(text)
+        except ValueError:
+            self._baseline_corrupt("baselines.json 不是合法 JSON")
+        if not isinstance(raw, dict) or any(
+            not isinstance(key, str)
+            or not isinstance(value, str)
+            or not value
             for key, value in raw.items()
-            if isinstance(value, str) and value
-        }
+        ):
+            self._baseline_corrupt(
+                "baselines.json 形状不对（应是 技能名→提交号 的对象）"
+            )
+        return dict(raw), True
+
+    def _baseline_corrupt(self, detail: str) -> NoReturn:
+        """基线记录存疑时的从严处置（R2-F5）：原件按内容哈希保全、
+        留一条 baseline_suspect 审计（同一份坏内容只记一次），然后
+        抛错拒绝——损坏与误指不许静默兼容成「最新提交即基线」。"""
+        self.history_dir.mkdir(parents=True, exist_ok=True)
+        data = self.baselines_path.read_bytes() if self.baselines_path.is_file() else b""
+        digest = hashlib.sha256(data).hexdigest()[:12]
+        evidence = self.history_dir / f"baselines.corrupt-{digest}.json"
+        if not evidence.exists():
+            evidence.write_bytes(data)
+            self._append_audit(
+                AuditRecord(
+                    timestamp=self._now_iso(),
+                    date=self._today(),
+                    skill="",
+                    action="baseline_suspect",
+                    actor="shell",
+                    reason=(
+                        f"认可基线记录存疑：{detail}；原件已保全到 "
+                        f"{evidence.name}，请人工核对 baselines.json 与 "
+                        "operations.jsonl 的基线推进记录后处理"
+                    ),
+                )
+            )
+        raise SkillSafetyError(
+            f"认可基线记录存疑（{detail}），已保全原件并拒绝操作；"
+            "请人工核对 baselines.json 与 operations.jsonl 后处理"
+        )
+
+    def _last_baseline_record(self, name: str) -> str | None:
+        """操作日志里该技能最后一次基线推进记录的提交号（R2-F5 的核对锚）。
+
+        坏行跳过（修尾在追加侧负责）；从未推进过返回 None。
+        """
+        if not self.journal_path.is_file():
+            return None
+        anchor = f"baseline:{name}"
+        found: str | None = None
+        for line in self.journal_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if (
+                isinstance(raw, dict)
+                and raw.get("op_id") == anchor
+                and isinstance(raw.get("baseline_commit"), str)
+            ):
+                found = raw["baseline_commit"]
+        return found
 
     def _set_baseline(self, name: str, commit: str) -> None:
-        """推进认可基线：只有 apply / rollback / adopt 完成时才许调用。"""
-        baselines = self._read_baselines()
+        """推进认可基线：只有 apply / rollback / adopt / 首次 snapshot
+        完成时才许调用。先在操作日志落锚点记录、再落 baselines.json
+        （R2-F5）：崩溃在中间只会让文件滞后于日志，下次核对按存疑
+        处理，不会静默认账；两边都已是该值时直接返回（幂等）。"""
+        baselines, _ = self._read_baselines()
+        if baselines.get(name) == commit and self._last_baseline_record(name) == commit:
+            return
+        self._append_journal(
+            {
+                "op_id": f"baseline:{name}",
+                "skill": name,
+                "baseline_commit": commit,
+                "state": "baseline",
+                "timestamp": self._now_iso(),
+            }
+        )
         if baselines.get(name) == commit:
             return
         baselines[name] = commit
@@ -600,12 +790,33 @@ class SkillSafetyShell:
         os.replace(tmp_path, self.baselines_path)
 
     def _baseline_commit(self, name: str) -> str | None:
-        """该技能的已认可基线提交。基线记录缺失时（旧仓库）退回最新
-        提交作兼容；新流程里每次基线推进都会落盘记录，不靠退回值。"""
-        recorded = self._read_baselines().get(name)
+        """该技能的已认可基线提交（R2-F5 从严口径）：
+
+        - baselines.json 有指针：必须与操作日志最后一次基线推进
+          记录一致（日志暂无记录的旧仓库除外，那是迁移兼容），且
+          必须指向真实存在的提交；任一对不上按存疑拒绝；
+        - 文件存在但缺该技能的条目、日志里却有推进记录：同样对
+          不上，存疑拒绝；
+        - 文件整体不存在（首次/迁移）：退回该技能最新提交兼容。
+        """
+        baselines, file_exists = self._read_baselines()
+        recorded = baselines.get(name)
+        journal_last = self._last_baseline_record(name)
         commits = self._commits_for(name)
-        if recorded is not None and recorded in commits:
+        if recorded is not None:
+            if journal_last is not None and journal_last != recorded:
+                self._baseline_corrupt(
+                    f"技能 {name!r} 的基线指针与操作日志最后一次基线推进记录对不上"
+                )
+            if recorded not in commits:
+                self._baseline_corrupt(
+                    f"技能 {name!r} 的基线指针指向不存在的提交"
+                )
             return recorded
+        if file_exists and journal_last is not None:
+            self._baseline_corrupt(
+                f"技能 {name!r} 在 baselines.json 里没有条目，但操作日志里有基线推进记录"
+            )
         return commits[0] if commits else None
 
     # ---------- 审计留痕 ----------
@@ -694,8 +905,60 @@ class SkillSafetyShell:
             digest.update(hashlib.sha256(tree[rel]).digest())
         return digest.hexdigest()
 
+    @staticmethod
+    def _is_complete_journal_line(segment: bytes) -> bool:
+        """一段字节是不是一整行完整的操作日志记录（JSON 对象）。"""
+        try:
+            raw = json.loads(segment.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return isinstance(raw, dict)
+
+    def _repair_journal_tail(self) -> None:
+        """追加前修尾（R2-F3，与待发箱 F5 同标准）：文件尾若是没有
+        换行结尾的残行——本身是完整记录的，只补一个换行把它收好；
+        是崩溃半行/坏数据的，原文整段保全到 operations.corrupt.log、
+        从日志里截断隔离并留审计，绝不让新记录粘在坏尾上被折叠
+        解析整行吞掉（第一轮 outbox 的同族教训，日志这边同样适用）。"""
+        if not self.journal_path.is_file():
+            return
+        data = self.journal_path.read_bytes()
+        if not data or data.endswith(b"\n"):
+            return
+        last_nl = data.rfind(b"\n")
+        tail = data[last_nl + 1 :]
+        if self._is_complete_journal_line(tail):
+            with self.journal_path.open("ab") as handle:
+                handle.write(b"\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return
+        self.history_dir.mkdir(parents=True, exist_ok=True)
+        with self.journal_quarantine_path.open("ab") as handle:
+            handle.write(
+                f"# {self._now_iso()} 隔离自 operations.jsonl 尾行\n".encode("utf-8")
+            )
+            handle.write(tail + b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        with self.journal_path.open("r+b") as handle:
+            handle.truncate(last_nl + 1)
+            handle.flush()
+            os.fsync(handle.fileno())
+        self._append_audit(
+            AuditRecord(
+                timestamp=self._now_iso(),
+                date=self._today(),
+                skill="",
+                action="journal_quarantine",
+                actor="shell",
+                reason="操作日志尾行是崩溃留下的坏数据，已原文保全并隔离，防下一条记录被粘连吞掉",
+            )
+        )
+
     def _append_journal(self, record: dict) -> None:
         self.history_dir.mkdir(parents=True, exist_ok=True)
+        self._repair_journal_tail()
         with self.journal_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
             handle.flush()
@@ -742,7 +1005,13 @@ class SkillSafetyShell:
         self._append_journal(record)
 
     def _read_operations(self) -> list[dict]:
-        """读操作日志：同一 op_id 的多行按落盘顺序折叠成最新状态。"""
+        """读操作日志：同一 op_id 的多行按落盘顺序折叠成最新状态。
+
+        基线锚点记录（op_id 形如 baseline:<技能>）不是操作意图，
+        不进这个清单（它有自己的读取口 _last_baseline_record）。
+        坏行跳过——尾行坏数据由追加侧修尾隔离（R2-F3），中间坏行
+        折叠后若拼不出完整意图，会在恢复时被结构核对标 suspect。
+        """
         if not self.journal_path.is_file():
             return []
         folded: dict[str, dict] = {}
@@ -761,11 +1030,205 @@ class SkillSafetyShell:
                 folded[op_id] = {}
                 order.append(op_id)
             folded[op_id].update(raw)
-        return [folded[op_id] for op_id in order]
+        return [
+            folded[op_id] for op_id in order if not op_id.startswith("baseline:")
+        ]
+
+    @staticmethod
+    def _operation_structure_issue(op: dict) -> str | None:
+        """操作意图结构核对（R2-F3）：恢复要用的关键字段缺一不可——
+        skill、action、改前/改后哈希、文件清单、通知原文（认账时
+        为 None 也算在场）、actor。缺了就是日志损坏/粘连的残骸，
+        显式存疑，不许当干净记录跳过、更不许拿残缺字段硬恢复。"""
+        skill = op.get("skill")
+        if not isinstance(skill, str) or not skill:
+            return "操作意图缺 skill 字段"
+        try:
+            _validate_skill_name(skill)
+        except SkillSafetyError:
+            return f"操作意图的 skill 不合法：{skill!r}"
+        if op.get("action") not in ("change", "rollback", "adopt_external"):
+            return "操作意图缺 action 或动作不认识"
+        for key in ("before_hash", "after_hash"):
+            value = op.get(key)
+            if (
+                not isinstance(value, str)
+                or len(value) != 64
+                or any(ch not in "0123456789abcdef" for ch in value)
+            ):
+                return f"操作意图缺 {key} 或哈希形状不对"
+        if not isinstance(op.get("files"), list):
+            return "操作意图缺 files 清单"
+        if "notification" not in op or not (
+            op["notification"] is None or isinstance(op["notification"], str)
+        ):
+            return "操作意图缺 notification 原文"
+        if not isinstance(op.get("actor"), str):
+            return "操作意图缺 actor"
+        return None
+
+    def _mark_operation_suspect(self, op: dict, issue: str) -> None:
+        """把结构残缺的操作意图显式标 suspect 并留痕（R2-F3）。"""
+        op_id = op["op_id"]
+        if not any(
+            raw.get("op_id") == op_id and raw.get("action") == "operation_suspect"
+            for raw in self._audit_raw_records()
+        ):
+            self._append_audit(
+                AuditRecord(
+                    timestamp=self._now_iso(),
+                    date=self._today(),
+                    skill=op.get("skill") if isinstance(op.get("skill"), str) else "",
+                    action="operation_suspect",
+                    actor="shell",
+                    reason=f"操作意图结构不完整，已存疑待人工核对：{issue}",
+                    op_id=op_id,
+                )
+            )
+        self._update_operation(op_id, "suspect", issue=issue)
+
+    def _note_recovery_failure(self, op: dict, exc: Exception) -> None:
+        """恢复失败显式留痕（R2-F3）：同一操作同一原因只记一次，
+        不刷屏；记录留在审计里，recovery_issues() 查得到，绝不
+        再像旧版那样裸 except 静默吞掉、调用方无从知晓。"""
+        op_id = op.get("op_id", "")
+        reason = f"恢复未完成操作时出错：{type(exc).__name__}: {exc}"
+        if any(
+            raw.get("op_id") == op_id
+            and raw.get("action") == "recovery_failed"
+            and raw.get("reason") == reason
+            for raw in self._audit_raw_records()
+        ):
+            return
+        self._append_audit(
+            AuditRecord(
+                timestamp=self._now_iso(),
+                date=self._today(),
+                skill=op.get("skill") if isinstance(op.get("skill"), str) else "",
+                action="recovery_failed",
+                actor="shell",
+                reason=reason,
+                op_id=op_id,
+            )
+        )
+
+    def recovery_issues(self) -> list[dict]:
+        """恢复没能干净处理的操作清单（R2-F3）：结构存疑的意图
+        （kind="suspect"）、恢复过程报错且仍未终结的操作
+        （kind="recovery_failed"）。只读查询，不拿锁、不触发恢复
+        本身；返回 [] 表示没有已知恢复问题。操作一旦走到终态
+        （done/aborted/conflict），其旧 recovery_failed 不再列出。"""
+        issues: list[dict] = []
+        ops = {op["op_id"]: op for op in self._read_operations()}
+        for op in ops.values():
+            if op.get("state") == "suspect":
+                issues.append(
+                    {
+                        "op_id": op["op_id"],
+                        "skill": op.get("skill")
+                        if isinstance(op.get("skill"), str)
+                        else "",
+                        "kind": "suspect",
+                        "detail": op.get("issue") or "操作意图结构不完整",
+                    }
+                )
+        for raw in self._audit_raw_records():
+            if raw.get("action") != "recovery_failed":
+                continue
+            op = ops.get(raw.get("op_id") or "")
+            if op is not None and op.get("state") in (
+                "done",
+                "aborted",
+                "conflict",
+                "suspect",
+            ):
+                continue
+            issues.append(
+                {
+                    "op_id": raw.get("op_id") or "",
+                    "skill": raw.get("skill") or "",
+                    "kind": "recovery_failed",
+                    "detail": raw.get("reason") or "",
+                }
+            )
+        return issues
+
+    def _recover_pending_swap(self, op: dict) -> None:
+        """目录交换跨进程恢复（R2-F4）：进程在两次改名之间猝死时，
+        按操作日志的交换记录与磁盘实际状态把技能目录找回可用
+        状态——技能目录还在，就清掉残留暂存/备份并对齐阶段；
+        目录不在（死在改名之间），暂存内容完整等于改后内容就
+        完成安装，否则把旧目录换回；暂存与备份都没了，退而用
+        改前提交的内容重建。实在恢复不了就保持原样，交给操作级
+        恢复按 conflict 留痕待人工，不假装恢复成功。"""
+        swap = op["swap"]
+        skill_dir = Path(swap["skill_dir"])
+        staging_dir = Path(swap["staging_dir"])
+        backup_dir = Path(swap["backup_dir"])
+        state = op.get("state", "prepared")
+
+        def set_phase(phase: str) -> None:
+            self._record_swap(
+                op["op_id"],
+                state,
+                phase=phase,
+                skill_dir=skill_dir,
+                staging_dir=staging_dir,
+                backup_dir=backup_dir,
+            )
+
+        if skill_dir.exists():
+            if backup_dir.exists():
+                # 新树已装好、旧树还没删：交换其实已完成，清残留
+                shutil.rmtree(backup_dir, ignore_errors=True)
+                if staging_dir.exists():
+                    shutil.rmtree(staging_dir, ignore_errors=True)
+                set_phase("done")
+            elif staging_dir.exists():
+                # 旧树原样还在、暂存没装上：交换没真正开始，清暂存
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                set_phase("rolled_back")
+            else:
+                set_phase("done")
+            return
+        # 技能目录不在：正死在两次改名之间
+        if staging_dir.is_dir() and (
+            self._tree_hash(self._read_dir_tree(staging_dir)) == op.get("after_hash")
+        ):
+            os.replace(staging_dir, skill_dir)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            set_phase("done")
+            return
+        if backup_dir.exists():
+            os.replace(backup_dir, skill_dir)
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+            set_phase("rolled_back")
+            return
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        before_commit = op.get("before_commit")
+        name = skill_dir.name
+        if before_commit:
+            tree = self._tree_at_commit_raw(before_commit, name)
+            if tree:
+                skill_dir.mkdir(parents=True, exist_ok=True)
+                for rel_posix, data in tree.items():
+                    target = skill_dir.joinpath(*PurePosixPath(rel_posix).parts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                set_phase("rolled_back")
 
     def _recover_operations(self) -> None:
-        """恢复未完成操作（每个公开入口在锁内先跑一遍）：
+        """恢复未完成操作（每个持锁写入口在锁内先跑一遍）：
 
+        - 先修操作日志尾行（R2-F3），再处理未完成的目录交换
+          （R2-F4）：进程猝死留下的半截交换先把技能目录恢复到
+          可用状态，后面的哈希判定才有意义；
+        - 结构不完整的操作意图显式标 suspect 并留痕（R2-F3），
+          不当干净跳过；恢复出错留 recovery_failed 审计（同因
+          不重复记），recovery_issues() 查得到，不再静默吞；
         - 现行内容 == 改后哈希（改动已落盘）：补齐镜像提交、基线、
           审计与通知（按 op_id 去重），标 done；
         - 现行内容 == 改前哈希（没落盘）：留 operation_failed 痕，标 aborted；
@@ -773,13 +1236,28 @@ class SkillSafetyShell:
           标 conflict，留待人工处理，不擅自覆盖。
         单个操作恢复出错不堵住其余操作与本次调用，下次入口再试。
         """
+        self._repair_journal_tail()
         for op in self._read_operations():
-            if op.get("state") in ("done", "aborted", "conflict"):
+            if op.get("state") in ("done", "aborted", "conflict", "suspect"):
+                continue
+            swap = op.get("swap")
+            if isinstance(swap, dict) and swap.get("phase") not in (
+                None,
+                "done",
+                "rolled_back",
+            ):
+                try:
+                    self._recover_pending_swap(op)
+                except Exception as exc:  # noqa: BLE001 - 失败要显式留痕，不堵其余恢复
+                    self._note_recovery_failure(op, exc)
+            issue = self._operation_structure_issue(op)
+            if issue is not None:
+                self._mark_operation_suspect(op, issue)
                 continue
             try:
                 self._recover_one(op)
-            except Exception:
-                continue
+            except Exception as exc:  # noqa: BLE001 - 同上：留痕后继续下一个
+                self._note_recovery_failure(op, exc)
 
     def _recover_one(self, op: dict) -> None:
         op_id = op["op_id"]
@@ -892,18 +1370,22 @@ class SkillSafetyShell:
                     names.add(raw_entry.decode("utf-8", "surrogateescape"))
         return sorted(names)
 
-    def _external_diff(self, name: str) -> list[str]:
+    def _external_diff(
+        self, name: str, current: dict[str, bytes] | None = None
+    ) -> list[str]:
         """现行目录与已认可基线逐文件比对，返回有出入的文件（排序后）。
 
         两边都走 LF 归一化口径，只有换行符不同的不算改动。没有
         基线时无从对账，返回空列表——首次写操作建立基线走壳的
-        正常流程，不算「吸收壳外改动」。
+        正常流程，不算「吸收壳外改动」。current 传了就用这份已
+        读到的内容比对（R2-F1：核验与构建用同一份，不重复读盘）。
         """
         baseline_commit = self._baseline_commit(name)
         if baseline_commit is None:
             return []
         baseline = self._tree_at_commit_raw(baseline_commit, name)
-        current = self._read_tree(name)
+        if current is None:
+            current = self._read_tree(name)
         return sorted(
             rel
             for rel in set(baseline) | set(current)
@@ -957,11 +1439,17 @@ class SkillSafetyShell:
             )
         )
 
-    def _guard_no_external_changes(self, name: str) -> None:
-        """写操作前对账：有未认账的壳外改动就硬闸拒绝（先留痕再拒绝）。"""
-        files = self._external_diff(name)
+    def _guard_no_external_changes(self, name: str) -> dict[str, bytes]:
+        """写操作前对账：有未认账的壳外改动就硬闸拒绝（先留痕再拒绝）。
+
+        返回核验当刻读到的现行内容——调用方必须拿它当改前基准
+        往下构建，不许再读一次盘（R2-F1：核验、构建、提交依据
+        同一份已认可内容；闸后又被壳外改动的内容，靠落盘前复核
+        检出并拒绝，绝不混进基准被静默认账）。"""
+        current = self._read_tree(name)
+        files = self._external_diff(name, current)
         if not files:
-            return
+            return current
         self._note_external_change(name, files)
         raise SkillSafetyError(
             f"技能 {name!r} 有未确认的壳外改动（{'、'.join(files)}）："
@@ -969,6 +1457,47 @@ class SkillSafetyShell:
             "先用 detect_external_changes 查看，确认无误后用 "
             "adopt_external_changes 认账，或把文件改回基线的样子"
         )
+
+    def _assert_current_tree(
+        self, name: str, expected: dict[str, bytes], stage: str
+    ) -> None:
+        """落盘前复核（R2-F1）：现行内容必须仍等于核验基准，期间被
+        壳外改动过就留痕并明确拒绝——什么都不动，竞态不进构建。"""
+        current = self._read_tree(name)
+        if current == expected:
+            return
+        drift = self._external_diff(name, current)
+        if drift:
+            self._note_external_change(name, drift)
+        raise SkillSafetyError(
+            f"技能 {name!r} 在{stage}期间被壳外改动（现行内容与核验基准不一致），"
+            "已拒绝执行、未动任何文件；先用 detect_external_changes 查看并处理"
+        )
+
+    def _assert_written_tree(self, name: str, expected: dict[str, bytes]) -> None:
+        """落盘后复核（R2-F1）：现行内容必须等于刚落盘的目标内容，
+        对不上（疑似壳外竞态在交换后又改了文件）就停在这里——不
+        提交镜像、不推进基线、不记成功留痕；操作意图留在日志里，
+        下个入口会按 conflict 留痕待人工，绝不静默认账。"""
+        current = self._read_tree(name)
+        if current != expected:
+            raise SkillSafetyError(
+                f"技能 {name!r} 落盘后复核不一致：现行内容与目标内容对不上"
+                "（疑似壳外竞态），已停止提交与基线推进，操作留待恢复核对"
+            )
+
+    def _verify_committed_tree(
+        self, name: str, commit: str, expected: dict[str, bytes], what: str
+    ) -> None:
+        """提交后核对（R2-F1）：镜像提交里的内容必须等于核验基准/
+        目标内容，对不上说明提交那一刻读到的已是竞态内容——拒绝
+        拿它推进基线；该提交只作历史记录保留，对账照样报得出。"""
+        committed = self._tree_at_commit_raw(commit, name)
+        if committed != expected:
+            raise SkillSafetyError(
+                f"技能 {name!r} 的{what}提交内容与核验基准不一致（疑似壳外竞态），"
+                "已拒绝推进基线；该提交只作历史记录保留"
+            )
 
     # ---------- 通知待发箱 ----------
 
@@ -1044,7 +1573,9 @@ class SkillSafetyShell:
         last_nl = data.rfind(b"\n")
         tail = data[last_nl + 1 :]
         if self._parse_outbox_line(tail) is not None:
-            with self.outbox_path.open("a") as handle:
+            # 必须二进制追加（R2-F2）：文本句柄写 bytes 必抛
+            # TypeError，有效尾条永远补不上换行、通知一直补不出。
+            with self.outbox_path.open("ab") as handle:
                 handle.write(b"\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1290,7 +1821,10 @@ class SkillSafetyShell:
         with self._locked():
             self._recover_operations()
             _validate_skill_name(name)
-            files = self._external_diff(name)
+            # 一次读盘定乾坤（R2-F1）：对账、哈希、提交核对都用这
+            # 一份现行内容，不给中途竞态留二次读盘的窗口。
+            current_tree = self._read_tree(name)
+            files = self._external_diff(name, current_tree)
             if not files:
                 return ChangeResult(skill=name, changed=False, action="adopt_external")
             self._guard_write(name, actor, reason or "认账壳外改动")
@@ -1313,7 +1847,6 @@ class SkillSafetyShell:
             baseline_tree = (
                 self._tree_at_commit_raw(before_commit, name) if before_commit else {}
             )
-            current_tree = self._read_tree(name)
             op_id = self._start_operation(
                 skill=name,
                 action="adopt_external",
@@ -1333,6 +1866,7 @@ class SkillSafetyShell:
             if after_commit is None:
                 after_commit = self._head_commit()
             if after_commit is not None:
+                self._verify_committed_tree(name, after_commit, current_tree, "认账")
                 self._set_baseline(name, after_commit)
             self._update_operation(op_id, "committed", after_commit=after_commit)
             self._append_audit(
@@ -1418,11 +1952,12 @@ class SkillSafetyShell:
             raise SkillSafetyError(f"没有这个技能（缺 SKILL.md）：{name!r}")
         # 防绕行硬闸：现行目录与认可基线对不上（有人绕开壳改了
         # 文件）就拒绝执行，绝不把壳外状态默默当成改前基线。
-        self._guard_no_external_changes(name)
+        # guard 返回的核验内容就是改前基准（R2-F1），下面构建只
+        # 用这一份，不再二次读盘给竞态留窗口。
+        before_tree = self._guard_no_external_changes(name)
         if not changes:
             return ChangeResult(skill=name, changed=False, action="change")
 
-        before_tree = self._read_tree(name)
         after_tree = dict(before_tree)
         touched: list[str] = []
         for rel, content in changes.items():
@@ -1455,14 +1990,21 @@ class SkillSafetyShell:
         # 整树预检（F7）：路径冲突/非法名在落盘前拒绝，不留部分修改。
         self._validate_tree_paths(after_tree)
 
-        before_commit = self._mirror_and_commit(
+        # 落盘前复核（R2-F1）：核验之后现行内容又被壳外动过，就
+        # 在这里拒绝——什么都不动，竞态内容不进快照、不进构建。
+        self._assert_current_tree(name, before_tree, "自改构建")
+        snap_commit = self._mirror_and_commit(
             name, f"[skill-safety] {self._today()} snapshot {name}: 自改前快照"
         )
-        if before_commit is None:
+        if snap_commit is not None:
+            self._verify_committed_tree(name, snap_commit, before_tree, "自改前快照")
+            before_commit = snap_commit
+        else:
             # 镜像与历史一致：最新提交就是改前状态的回滚点。
             existing = self._commits_for(name)
             before_commit = existing[0] if existing else None
-        if name not in self._read_baselines() and before_commit is not None:
+        baselines_now, _ = self._read_baselines()
+        if name not in baselines_now and before_commit is not None:
             # 首次经壳写入：改前状态即初始认可基线。
             self._set_baseline(name, before_commit)
         files = sorted(touched)
@@ -1481,12 +2023,16 @@ class SkillSafetyShell:
             before_hash=self._tree_hash(before_tree),
             after_hash=self._tree_hash(after_tree),
         )
-        self._write_tree(name, after_tree)
+        self._write_tree(name, after_tree, op_id=op_id)
+        # 落盘后复核（R2-F1）：与目标对不上就停在这里，不提交、
+        # 不推进基线，操作留待恢复按 conflict 核对。
+        self._assert_written_tree(name, after_tree)
         after_commit = self._mirror_and_commit(
             name,
             f"[skill-safety] {self._today()} change {name} by {actor}: {reason or '自改'}",
         )
         if after_commit is not None:
+            self._verify_committed_tree(name, after_commit, after_tree, "自改")
             self._set_baseline(name, after_commit)
         self._update_operation(op_id, "committed", after_commit=after_commit)
         self._append_audit(
@@ -1548,8 +2094,9 @@ class SkillSafetyShell:
     ) -> ChangeResult:
         _validate_skill_name(name)
         self._guard_write(name, actor, reason)
-        # 防绕行硬闸：同 apply_change，回滚前也先对账。
-        self._guard_no_external_changes(name)
+        # 防绕行硬闸：同 apply_change，回滚前也先对账；guard 返回
+        # 的核验内容即现状基准（R2-F1），下面只用这一份。
+        current_tree = self._guard_no_external_changes(name)
         commits = self._commits_for(name)
         if to_commit is None:
             if len(commits) < 2:
@@ -1572,7 +2119,6 @@ class SkillSafetyShell:
         except (SkillFormatError, UnicodeDecodeError) as exc:
             raise SkillSafetyError(f"目标版本的 SKILL.md 校验不过，未回滚：{exc}") from exc
         self._validate_tree_paths(target_tree)
-        current_tree = self._read_tree(name)
         if target_tree == current_tree:
             return ChangeResult(skill=name, changed=False, action="rollback")
         before_commit = commits[0] if commits else None
@@ -1596,13 +2142,18 @@ class SkillSafetyShell:
             before_hash=self._tree_hash(current_tree),
             after_hash=self._tree_hash(target_tree),
         )
-        self._write_tree(name, target_tree)
+        # 落盘前复核（R2-F1）：核验之后现状又被壳外动过就拒绝。
+        self._assert_current_tree(name, current_tree, "回滚构建")
+        self._write_tree(name, target_tree, op_id=op_id)
+        # 落盘后复核（R2-F1）：同 apply_change，对不上就停在这里。
+        self._assert_written_tree(name, target_tree)
         after_commit = self._mirror_and_commit(
             name,
             f"[skill-safety] {self._today()} rollback {name} to {target[:8]} by {actor}: "
             f"{reason or '回滚'}",
         )
         if after_commit is not None:
+            self._verify_committed_tree(name, after_commit, target_tree, "回滚")
             self._set_baseline(name, after_commit)
         self._update_operation(op_id, "committed", after_commit=after_commit)
         self._append_audit(

@@ -2,9 +2,14 @@
 # 全部离线：技能包与历史仓库都在 tmp_path 里现造，git 只操作本地临时仓库，
 # 不联网、不调模型、不产生费用。对应方案追加决定十七的壳四件。
 
+import json
 import shutil
+import subprocess
+import sys
+import textwrap
 import threading
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -911,3 +916,245 @@ def test_f11_detect_all_uses_git_history_not_mirror_workdir(root):
     shutil.rmtree(shell.repo_dir / "pdf-tools")  # 镜像工作目录被清掉
     _external_edit(root, "scripts/run.py", "print('hacked')\n")
     assert shell.detect_external_changes() == {"pdf-tools": ["scripts/run.py"]}
+
+
+# ---------- 补修第二轮回归（贵妃第二轮复验 R2-F1–R2-F5 的反向断言） ----------
+# 每条对应第二轮报告的一项：旧代码下这些断言应当失败，修好后必须全过。
+
+
+# R2-F1：guard 通过后、落盘前混进来的壳外写——必须检出并拒绝，
+# 壳什么都不动，基线不被洗，竞态内容不进构建
+def test_r2f1_external_write_after_guard_blocks_apply_and_changes_nothing(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    original_guard = shell._guard_no_external_changes
+
+    def guard_then_external_write(name):
+        tree = original_guard(name)
+        # 闸刚过就有人绕开壳直接改文件（复刻 P11 的注入点）
+        (root / "pdf-tools" / "scripts" / "run.py").write_text(
+            "print('EXTERNAL')\n", encoding="utf-8"
+        )
+        return tree
+
+    shell._guard_no_external_changes = guard_then_external_write
+    try:
+        with pytest.raises(SkillSafetyError):
+            shell.apply_change("pdf-tools", {"b.txt": "new"}, actor="self-review")
+    finally:
+        shell._guard_no_external_changes = original_guard
+    # 壳什么都没动：新文件没落盘、SKILL.md 还是原样、没有新提交
+    assert not (root / "pdf-tools" / "b.txt").exists()
+    assert (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8") == SKILL_MD_V1
+    assert len(shell.snapshots("pdf-tools")) == 1
+    # 壳外写原样留在盘上（那是外写者的内容，壳不擅自覆盖），基线
+    # 没被洗：对账照样报、留痕有 external_change、没有 change
+    assert (root / "pdf-tools" / "scripts" / "run.py").read_text(
+        encoding="utf-8"
+    ) == "print('EXTERNAL')\n"
+    assert shell.detect_external_changes() == {"pdf-tools": ["scripts/run.py"]}
+    actions = [r.action for r in shell.audit_trail("pdf-tools")]
+    assert "change" not in actions
+    assert "external_change" in actions
+
+
+# R2-F2：outbox 尾条完整有效、只缺换行——补换行不再抛 TypeError，
+# 第二条通知正常入箱、跨实例读得全（旧代码此分支必抛错）
+def test_r2f2_outbox_valid_tail_without_newline_repaired(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    data = shell.outbox_path.read_bytes()
+    assert data.endswith(b"\n")
+    shell.outbox_path.write_bytes(data[:-1])  # 剥掉尾部换行，JSON 保持完整
+    result = shell.apply_change("pdf-tools", {"a.txt": "x"}, actor="self-review")
+    assert result.changed is True
+    assert [e.id for e in shell.pending_notifications()] == [1, 2]
+    # 跨实例照样读得全：补发路径不再撞同一个错误
+    assert [e.id for e in make_shell(root).pending_notifications()] == [1, 2]
+
+
+# R2-F3（修尾）：operations.jsonl 尾行半行先隔离保全，新操作的
+# prepared 记录不被粘连吞掉，恢复能把通知补齐
+def test_r2f3_journal_partial_tail_quarantined_and_recovery_completes(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    shell.ack_notifications()
+    with shell.journal_path.open("ab") as handle:
+        handle.write(b'{"op_id":"partial",')  # 崩溃半行，无换行结尾
+    original = shell._enqueue_notification
+
+    def boom(*args, **kwargs):
+        raise OSError("模拟入箱崩溃")
+
+    shell._enqueue_notification = boom
+    with pytest.raises(OSError):
+        shell.apply_change("pdf-tools", {"a.txt": "new"}, actor="self-review")
+    shell._enqueue_notification = original
+    # 半行原文进了隔离文件、留了审计，没把 prepared 粘住
+    assert "partial" in shell.journal_quarantine_path.read_text(encoding="utf-8")
+    assert any(r.action == "journal_quarantine" for r in shell.audit_trail())
+    # 新实例恢复：通知补齐、对账干净、没有恢复问题
+    reopened = make_shell(root)
+    pending = reopened.pending_notifications()
+    assert len(pending) == 1
+    assert pending[0].action == "change"
+    assert reopened.detect_external_changes() == {}
+    assert reopened.recovery_issues() == []
+
+
+# R2-F3（结构核对）：只有 op_id/state 的残缺意图不许当干净跳过，
+# 显式标 suspect、留痕，recovery_issues 查得到
+def test_r2f3_structurally_incomplete_operation_marked_suspect(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    with shell.journal_path.open("a", encoding="utf-8") as handle:
+        handle.write('{"op_id": "deadbeefcafe", "state": "prepared"}\n')
+    shell.pending_notifications()  # 任一持锁入口触发恢复
+    issues = shell.recovery_issues()
+    suspect = [i for i in issues if i["op_id"] == "deadbeefcafe"]
+    assert len(suspect) == 1
+    assert suspect[0]["kind"] == "suspect"
+    assert any(
+        r.action == "operation_suspect" and r.op_id == "deadbeefcafe"
+        for r in shell.audit_trail()
+    )
+    # 正常待发不受牵连
+    assert len(shell.pending_notifications()) == 1
+
+
+# R2-F3（失败显式化）：恢复持续失败时不再静默——recovery_issues
+# 报得出来、审计留痕且同因不刷屏；修好后恢复完成、清单清空
+def test_r2f3_recovery_failure_is_visible_and_clears_after_repair(root):
+    shell = make_shell(root)
+    original = shell._enqueue_notification
+
+    def boom(*args, **kwargs):
+        raise OSError("模拟入箱持续崩溃")
+
+    shell._enqueue_notification = boom
+    with pytest.raises(OSError):
+        shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    assert shell.pending_notifications() == []  # 通知还没补上
+    issues = shell.recovery_issues()
+    failed = [i for i in issues if i["kind"] == "recovery_failed"]
+    assert len(failed) == 1
+    assert failed[0]["skill"] == "pdf-tools"
+    shell.pending_notifications()  # 再触发一次恢复：同因不重复留痕
+    assert len([r for r in shell.audit_trail() if r.action == "recovery_failed"]) == 1
+    shell._enqueue_notification = original
+    assert len(shell.pending_notifications()) == 1  # 恢复完成
+    assert shell.recovery_issues() == []  # 操作终结后旧失败不再列出
+
+
+# R2-F4：子进程在目录交换第一次改名后猝死（os._exit，非异常），
+# 技能目录消失；新实例靠交换记录恢复到可用状态（旧树或新树完整其一）
+def test_r2f4_process_death_mid_swap_recovers_skill_dir(root, tmp_path):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    v2_path = tmp_path / "skill_v2.md"
+    v2_path.write_text(SKILL_MD_V2, encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
+    child = tmp_path / "die_mid_swap.py"
+    child.write_text(
+        textwrap.dedent(
+            """
+            import os
+            import sys
+            from pathlib import Path
+
+            sys.path.insert(0, sys.argv[3])
+            from skills.safety_shell import SkillSafetyShell
+
+            root = Path(sys.argv[1])
+            content = Path(sys.argv[2]).read_text(encoding="utf-8")
+            shell = SkillSafetyShell(root)
+            real_replace = os.replace
+
+            def dying_replace(src, dst):
+                result = real_replace(src, dst)
+                if Path(src).name == "pdf-tools" and "-old-" in Path(dst).name:
+                    os._exit(74)
+                return result
+
+            os.replace = dying_replace
+            shell.apply_change("pdf-tools", {"SKILL.md": content}, actor="child")
+            """
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [sys.executable, str(child), str(root), str(v2_path), str(repo_root)],
+        capture_output=True,
+        timeout=120,
+    )
+    assert proc.returncode == 74, proc.stderr.decode("utf-8", "replace")
+    assert not (root / "pdf-tools").exists()  # 正死在两次改名之间
+    reopened = make_shell(root)
+    reopened.pending_notifications()  # 任一持锁入口先跑恢复
+    skill_dir = root / "pdf-tools"
+    assert skill_dir.is_dir()  # 目录回来了，不许凭空消失
+    content = (skill_dir / "SKILL.md").read_text(encoding="utf-8")
+    assert content in (SKILL_MD_V1, SKILL_MD_V2)  # 旧树或新树，完整其一
+    assert reopened.detect_external_changes() == {}
+    staging_base = root / ".skill-safety" / "staging"
+    assert not staging_base.exists() or list(staging_base.iterdir()) == []
+
+
+# R2-F5：baselines.json 坏 JSON——从严拒绝、原件保全、留痕，
+# 坏文件本身不被静默重置（旧代码是静默退回最新提交当基线）
+def test_r2f5_baselines_corrupt_json_refused_and_preserved(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    shell.baselines_path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change("pdf-tools", {"a.txt": "x"}, actor="self-review")
+    with pytest.raises(SkillSafetyError):
+        shell.detect_external_changes()
+    evidence = list(shell.history_dir.glob("baselines.corrupt-*.json"))
+    assert len(evidence) == 1
+    assert evidence[0].read_text(encoding="utf-8") == "{not json"
+    assert shell.baselines_path.read_text(encoding="utf-8") == "{not json"
+    assert any(r.action == "baseline_suspect" for r in shell.audit_trail())
+
+
+# R2-F5：指针被改回旧的合法提交——与日志锚点对不上，detect 不许
+# 变回 {} 静默吸收，必须显式拒绝（复刻报告实证一）
+def test_r2f5_baseline_pointer_rolled_back_to_old_commit_refused(root):
+    shell = make_shell(root)
+    first = shell.snapshot("pdf-tools")
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    _external_edit(root, "scripts/run.py", "print('hacked')\n")
+    assert shell.detect_external_changes() == {"pdf-tools": ["scripts/run.py"]}
+    baselines = json.loads(shell.baselines_path.read_text(encoding="utf-8"))
+    baselines["pdf-tools"] = first.after_commit
+    shell.baselines_path.write_text(json.dumps(baselines), encoding="utf-8")
+    with pytest.raises(SkillSafetyError):
+        shell.detect_external_changes()
+    with pytest.raises(SkillSafetyError):
+        shell.apply_change("pdf-tools", {"a.txt": "x"}, actor="self-review")
+
+
+# R2-F5：指针指向不存在的提交——同样存疑拒绝，不当认可依据
+def test_r2f5_baseline_pointer_to_nonexistent_commit_refused(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    baselines = json.loads(shell.baselines_path.read_text(encoding="utf-8"))
+    baselines["pdf-tools"] = "deadbeef" * 5
+    shell.baselines_path.write_text(json.dumps(baselines), encoding="utf-8")
+    with pytest.raises(SkillSafetyError):
+        shell.detect_external_changes()
+
+
+# R2-F5（兼容边界）：基线文件整体不存在是首次/迁移，不是损坏——
+# 退回最新提交兼容，写操作照常，基线随之重新落盘
+def test_r2f5_missing_baselines_file_is_migration_not_corruption(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    shell.baselines_path.unlink()  # 模拟旧仓库：有历史提交、没有基线文件
+    assert shell.detect_external_changes() == {}
+    result = shell.apply_change(
+        "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review"
+    )
+    assert result.changed is True
+    assert shell.baselines_path.is_file()
+    assert shell.detect_external_changes() == {}
