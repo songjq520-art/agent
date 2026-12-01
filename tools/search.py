@@ -8,8 +8,9 @@
 #   - Parallel MCP：零门槛入口兼兜底，不用注册、不用 Key、不用绑卡；
 #     走托管 MCP（https://mcp.parallel.ai/mcp，没有末尾斜杠），调 web_search。
 #     默认 fast 模式（中文查询用 fast，Turbo 只支持英文和日文）。
-#   - SearchService：统一调度器——先试不用翻译的（Tavily → Parallel），
-#     前面免费额度用完或失败了，才走 AnySearch（中文要翻译）；
+#   - SearchService：统一调度器——按既定分工排链：AnySearch 主力
+#     第一、Tavily 第二（兼交叉验证位）、Parallel 兜底（2026-12-01
+#     BOOS 定，改此前 Tavily → Parallel → AnySearch 的实际顺序）；
 #     失败/额度用完/没结果 → 顺着链路切备选；cross_check 时两个服务
 #     的结果互相印证（多源印证）；失败和无结果区分开；保留来源 URL 和时间；
 #     所有服务都失败/都没结果时老实说失败，绝不编结果。
@@ -642,17 +643,21 @@ class ParallelProvider:
 # ---------- 统一调度器 ----------
 
 # 路由表（按任务类型，不是一股脑全试）：
-#   普通查询和结构化信息都先走不用翻译的：Tavily → Parallel → AnySearch。
-#   Tavily（中文直接搜，一个月 1000 次免费额度）先用，Parallel
-#   （不用注册、不用 Key）兜底，前面两个额度用完或失败了，才走
-#   AnySearch（每天 1000 次免费，但中文要翻译，多花翻译钱）。
-#   失败回落按链路顺序走（402 超额、429、报错都算失败、自动下一个），
-#   不用另加额度计数逻辑。
+#   顺序按既定分工（2026-12-01 BOOS 定）：AnySearch 主力排第一
+#   （每天 1000 次免费；中文查询要先翻成英文再搜，是它排第一的
+#   已知代价，分工如此，不再为省翻译钱把它压到最后）、Tavily
+#   第二（验证位：链路回退的第二站，同时是 AnySearch 的交叉
+#   验证搭档，见 _CROSS_CHECK_PARTNER）、Parallel 兜底（不用
+#   注册、不用 Key，前面两家都倒下时保底）。
+#   失败回落按链路顺序走（402 超额、429、报错、没结果都算，
+#   自动下一个），不用另加额度计数逻辑。此前实际顺序是
+#   Tavily → Parallel → AnySearch，与分工名实不符，2026-12-01 改对。
 _CHAINS = {
-    "normal": ["tavily", "parallel", "anysearch"],
-    "structured": ["tavily", "parallel", "anysearch"],
+    "normal": ["anysearch", "tavily", "parallel"],
+    "structured": ["anysearch", "tavily", "parallel"],
 }
 # 交叉验证的搭档：主服务是谁，就用另一个服务的结果互相印证。
+# AnySearch（主力）的搭档是 Tavily（验证位），正合分工，不用改。
 _CROSS_CHECK_PARTNER = {"anysearch": "tavily", "tavily": "anysearch", "parallel": "anysearch"}
 
 

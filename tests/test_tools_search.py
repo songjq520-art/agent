@@ -315,25 +315,26 @@ def ok_outcome(query, provider, urls):
 
 
 def test_scheduler_falls_back_on_402():
-    # 链路第一家 Tavily 额度用完（402），切备选 Parallel，AnySearch 不用试。
+    # 链路第一家 AnySearch 额度用完（402），切第二家 Tavily，
+    # Parallel 不用试（2026-12-01 顺序改对后按新链路改）。
+    anysearch = FakeProvider(
+        "anysearch", [QuotaExhausted("anysearch", 402, "日额度用完")]
+    )
     tavily = FakeProvider(
-        "tavily", [QuotaExhausted("tavily", 402, "月额度用完")]
+        "tavily", [ok_outcome("q", "tavily", ["https://t.com/1"])]
     )
-    parallel = FakeProvider(
-        "parallel", [ok_outcome("q", "parallel", ["https://p.com/1"])]
-    )
-    anysearch = FakeProvider("anysearch", [])
+    parallel = FakeProvider("parallel", [])
     service = SearchService(anysearch=anysearch, tavily=tavily, parallel=parallel)
     outcome = service.search("q")
     assert outcome.status == "ok"
-    assert outcome.provider == "parallel"
+    assert outcome.provider == "tavily"
     assert len(outcome.results) == 1
     assert len(outcome.attempts) == 2
-    assert outcome.attempts[0]["provider"] == "tavily"
+    assert outcome.attempts[0]["provider"] == "anysearch"
     assert outcome.attempts[0]["status"] == "failed"
-    assert outcome.attempts[1]["provider"] == "parallel"
+    assert outcome.attempts[1]["provider"] == "tavily"
     assert outcome.attempts[1]["status"] == "ok"
-    assert anysearch.calls == []  # 备选成功了就不再往下试
+    assert parallel.calls == []  # 备选成功了就不再往下试
 
 
 def test_scheduler_force_provider_failure_names_only_tried_provider():
@@ -381,7 +382,8 @@ def test_scheduler_failed_and_empty_listed_separately():
     outcome = service.search("q")
     assert outcome.status == "failed"
     assert "都失败了" in outcome.error
-    assert "（parallel、anysearch）" in outcome.error
+    # 失败名单按链路顺序（anysearch 在 parallel 前，2026-12-01 改对后）。
+    assert "（anysearch、parallel）" in outcome.error
     assert "（tavily" not in outcome.error
     assert "tavily 没找到结果" in outcome.error
 
@@ -442,17 +444,23 @@ def test_scheduler_cross_check_merges_and_corrobates():
 
 
 def test_scheduler_skips_unavailable_provider():
-    anysearch = FakeProvider("anysearch", [ok_outcome("q", "anysearch", ["https://a.com"])])
+    # AnySearch（第一家）挂了，Tavily 没 Key 被跳过（原因记进
+    # attempts），落到兜底 Parallel（2026-12-01 新链路）。
+    anysearch = FakeProvider("anysearch", [ToolError("anysearch 挂了")])
     tavily = FakeProvider(
         "tavily", [], available=False, unavailable_reason="未配置 TAVILY_API_KEY"
     )
-    parallel = FakeProvider("parallel", [])
+    parallel = FakeProvider(
+        "parallel", [ok_outcome("q", "parallel", ["https://p.com/1"])]
+    )
     service = SearchService(anysearch=anysearch, tavily=tavily, parallel=parallel)
     outcome = service.search("q", kind="structured")
     assert outcome.status == "ok"
-    assert outcome.provider == "anysearch"  # Tavily 没 Key，跳过它走 AnySearch
+    assert outcome.provider == "parallel"
     assert tavily.calls == []
-    assert any(a.get("reason") == "未配置 TAVILY_API_KEY" for a in outcome.attempts)
+    skipped = [a for a in outcome.attempts if a["provider"] == "tavily"]
+    assert skipped and skipped[0]["status"] == "skipped"
+    assert skipped[0].get("reason") == "未配置 TAVILY_API_KEY"
 
 
 def test_scheduler_quality_notes_present():
@@ -474,49 +482,51 @@ def test_scheduler_quality_notes_present():
 # ---------- 多场景补充（BOOS 2026-11-10 要求：不只测正常路） ----------
 
 
-def test_scheduler_normal_routes_to_tavily_first():
-    # 9 号：普通查询也先走 Tavily（不用翻译的放前面），Tavily 行了就
-    # 不再试别的——AnySearch（要翻译的）放最后，前面额度用完才轮到它。
-    tavily = FakeProvider(
-        "tavily", [ok_outcome("q", "tavily", ["https://t.com/1"])]
+def test_scheduler_normal_routes_to_anysearch_first():
+    # 普通查询先走主力 AnySearch（2026-12-01 BOOS 定顺序改对），
+    # AnySearch 行了就不再试别的。
+    anysearch = FakeProvider(
+        "anysearch", [ok_outcome("q", "anysearch", ["https://a.com/1"])]
     )
-    anysearch = FakeProvider("anysearch", [])
+    tavily = FakeProvider("tavily", [])
     parallel = FakeProvider("parallel", [])
     service = SearchService(anysearch=anysearch, tavily=tavily, parallel=parallel)
     outcome = service.search("q", kind="normal")
     assert outcome.status == "ok"
-    assert outcome.provider == "tavily"
-    assert anysearch.calls == [] and parallel.calls == []
+    assert outcome.provider == "anysearch"
+    assert tavily.calls == [] and parallel.calls == []
 
 
-def test_scheduler_structured_routes_to_tavily_first():
-    # 结构化查询先走 Tavily，Tavily 行了就不再试别的。
-    tavily = FakeProvider(
-        "tavily", [ok_outcome("q", "tavily", ["https://t.com/1"])]
+def test_scheduler_structured_routes_to_anysearch_first():
+    # 结构化查询同样先走主力 AnySearch，行了就不再试别的。
+    anysearch = FakeProvider(
+        "anysearch", [ok_outcome("q", "anysearch", ["https://a.com/1"])]
     )
-    anysearch = FakeProvider("anysearch", [])
+    tavily = FakeProvider("tavily", [])
     parallel = FakeProvider("parallel", [])
     service = SearchService(anysearch=anysearch, tavily=tavily, parallel=parallel)
     outcome = service.search("q", kind="structured")
     assert outcome.status == "ok"
-    assert outcome.provider == "tavily"
-    assert anysearch.calls == [] and parallel.calls == []
+    assert outcome.provider == "anysearch"
+    assert tavily.calls == [] and parallel.calls == []
 
 
 def test_scheduler_provider_down_falls_back():
-    # 链路第一家 Tavily 挂了（不是 402，是直接报错），也要切备选，不能直接认栽。
-    tavily = FakeProvider("tavily", [ToolError("tavily 连不上")])
-    parallel = FakeProvider(
-        "parallel", [ok_outcome("q", "parallel", ["https://p.com/1"])]
+    # 链路第一家 AnySearch 挂了（不是 402，是直接报错），也要切
+    # 第二家 Tavily，不能直接认栽（2026-12-01 新链路）。
+    anysearch = FakeProvider("anysearch", [ToolError("anysearch 连不上")])
+    tavily = FakeProvider(
+        "tavily", [ok_outcome("q", "tavily", ["https://t.com/1"])]
     )
     service = SearchService(
-        anysearch=FakeProvider("anysearch", []),
+        anysearch=anysearch,
         tavily=tavily,
-        parallel=parallel,
+        parallel=FakeProvider("parallel", []),
     )
     outcome = service.search("q")
     assert outcome.status == "ok"
-    assert outcome.provider == "parallel"
+    assert outcome.provider == "tavily"
+    assert outcome.attempts[0]["provider"] == "anysearch"
     assert outcome.attempts[0]["status"] == "failed"
     assert "连不上" in outcome.attempts[0]["reason"]
 
@@ -802,16 +812,18 @@ def test_translator_translates_chinese_query_for_anysearch_only():
     assert outcome.provider == "anysearch"
     assert anysearch.calls == ["Guangzhou weather"]
     assert ("广州天气", "en") in translator.calls
-    # AnySearch 是链路最后一家才赢的，翻过的查询记在赢的那条 attempt 上，
-    # 不在 attempts[0]（前面是 Tavily、Parallel 的空 attempt）。
+    # AnySearch 是链路第一家（2026-12-01 改对），翻过的查询记在赢的
+    # 那条 attempt 上。
     ok_attempt = [a for a in outcome.attempts if a["status"] == "ok"][0]
     assert ok_attempt["translated_query"] == "Guangzhou weather"
     assert outcome.query == "广州天气"
     assert outcome.quality["translated_back"] is True
 
 
-def test_translator_skips_tavily_chinese_query():
-    # 结构化查询走 Tavily 优先：Tavily 中文直接搜，不翻。
+def test_translator_tavily_gets_original_chinese_query():
+    # Tavily 中文直接搜、不翻：哪怕它排在链路第二家（第一家
+    # AnySearch 没结果才轮到它），轮到它时拿的也是中文原文；
+    # 翻译只发生在 AnySearch 那一家身上（2026-12-01 新链路）。
     translator = FakeTranslator({("广州天气", "en"): "Guangzhou weather"})
     tavily = FakeProvider(
         "tavily", [ok_outcome("广州天气", "tavily", ["https://t.com/1"])]
@@ -825,7 +837,8 @@ def test_translator_skips_tavily_chinese_query():
     outcome = service.search("广州天气", kind="structured")
     assert outcome.provider == "tavily"
     assert tavily.calls == ["广州天气"]
-    assert translator.calls == []
+    # 翻译器只被 AnySearch 那次调用用过（翻成英文），没给 Tavily 用。
+    assert translator.calls == [("广州天气", "en")]
 
 
 def test_translator_skips_english_query():
@@ -899,7 +912,7 @@ def test_translator_failure_falls_back_to_original_query():
 
 def test_translator_cross_check_partner_gets_original_query():
     # 交叉验证的搭档拿原查询（中文），不拿翻过的英文。
-    # AnySearch 赢主链路（Tavily、Parallel 没结果才轮到它），搭档 Tavily
+    # AnySearch 赢主链路（链路第一家，2026-12-01 改对），搭档 Tavily
     # 拿中文原文去印证。
     translator = FakeTranslator({("广州天气", "en"): "Guangzhou weather"})
     anysearch = FakeProvider(
@@ -913,9 +926,10 @@ def test_translator_cross_check_partner_gets_original_query():
         translator=translator,
     )
     outcome = service.search("广州天气", cross_check=True)
-    # Tavily 被调了两次：主链路第一次（没结果），交叉验证搭档第二次；
-    # 两次拿的都是中文原文，没拿翻过的英文。
-    assert tavily.calls == ["广州天气", "广州天气"]
+    # AnySearch 主链路拿翻过的英文赢了；搭档 Tavily 只在交叉验证时
+    # 被调一次，拿的是中文原文，没拿翻过的英文。
+    assert anysearch.calls == ["Guangzhou weather"]
+    assert tavily.calls == ["广州天气"]
     assert len(outcome.results) == 1
 
 
@@ -935,6 +949,13 @@ def test_translator_cross_check_partner_anysearch_gets_translated_query():
     anysearch = FakeProvider(
         "anysearch",
         [
+            # 主链路第一家先被调一次：没结果，才轮到 Tavily 赢。
+            SearchOutcome(
+                query="Guangzhou weather",
+                provider="anysearch",
+                status="no_results",
+                results=[],
+            ),
             SearchOutcome(
                 query="Guangzhou weather",
                 provider="anysearch",
@@ -946,7 +967,7 @@ def test_translator_cross_check_partner_anysearch_gets_translated_query():
                         snippet="Clear sky",
                     )
                 ],
-            )
+            ),
         ],
     )
     service = SearchService(
@@ -958,7 +979,9 @@ def test_translator_cross_check_partner_anysearch_gets_translated_query():
     outcome = service.search("广州天气", kind="structured", cross_check=True)
     assert outcome.provider == "tavily"
     assert tavily.calls == ["广州天气"]  # Tavily 中文直接搜，不翻
-    assert anysearch.calls == ["Guangzhou weather"]  # 搭档 AnySearch 拿翻过的英文
+    # AnySearch 被调两次（主链路第一家 + 交叉验证搭档），两次拿的
+    # 都是翻过的英文——搭档那路绝不能拿中文原文（Bug A）。
+    assert anysearch.calls == ["Guangzhou weather", "Guangzhou weather"]
     assert ("广州天气", "en") in translator.calls
     # 搭档新并进来的结果翻回了中文
     assert outcome.results[1].title == "广州晴"
@@ -1008,23 +1031,25 @@ def test_date_range_keeps_in_range_drops_out_of_range():
 
 def test_date_range_empty_falls_through_to_next_provider():
     # 一家服务过滤后没结果就顺着链路切下一家，别拿别的日子的数当答案。
+    # 链路第一家 AnySearch 过滤后为空，切第二家 Tavily（2026-12-01 新链路）。
+    anysearch = FakeProvider(
+        "anysearch",
+        [_dated_outcome("q", "anysearch", [("纳指 25253.14", "2026-11-09")])],
+    )
     tavily = FakeProvider(
         "tavily",
-        [_dated_outcome("q", "tavily", [("纳指 25253.14", "2026-11-09")])],
-    )
-    parallel = FakeProvider(
-        "parallel",
-        [_dated_outcome("q", "parallel", [("纳指 25065.88", "2026-11-10")])],
+        [_dated_outcome("q", "tavily", [("纳指 25065.88", "2026-11-10")])],
     )
     service = SearchService(
-        anysearch=FakeProvider("anysearch", []),
+        anysearch=anysearch,
         tavily=tavily,
-        parallel=parallel,
+        parallel=FakeProvider("parallel", []),
     )
     outcome = service.search("q", date_range={"start": "2026-11-10", "end": "2026-11-10"})
     assert outcome.status == "ok"
-    assert outcome.provider == "parallel"
+    assert outcome.provider == "tavily"
     assert [r.title for r in outcome.results] == ["纳指 25065.88"]
+    assert outcome.attempts[0]["provider"] == "anysearch"
     assert outcome.attempts[0]["status"] == "empty"
     assert outcome.attempts[0]["date_filtered"] is True
 
