@@ -140,6 +140,44 @@ SEMANTIC_JUDGE = {
     "max_tokens": 300,
 }
 
+# ORGANIZING_JUDGE（整理记忆判官的主备配置，2026-12-01 工具层块
+# 顺带项：原来写死在 memory/model_router.py 的模块常量，搬到这里
+# 集中管，行为与默认值与原来严格一致）：
+#   primary_model：主力判官（默认 deepseek-v4-pro，满血版）；
+#   fallback_model：备选第一层（默认 deepseek-flash），主力连续
+#     failures_to_fallback 次调不通就切过去；
+#   monthly_cap_usd：每月大模型花费上限（默认 3 美元，超了只提醒、
+#     不断服务，BOOS 2026-11-19 定）。
+#   换模型改这里或设环境变量，不用改 model_router.py 的判断代码。
+def _organizing_judge_config():
+    def _int_env(name, default):
+        try:
+            return int(os.environ.get(name, "") or default)
+        except ValueError:
+            return default
+
+    def _float_env(name, default):
+        try:
+            return float(os.environ.get(name, "") or default)
+        except ValueError:
+            return default
+
+    return {
+        "primary_model": os.environ.get(
+            "SHIER_ORGANIZER_PRIMARY_MODEL", "deepseek-v4-pro"
+        ),
+        "fallback_model": os.environ.get(
+            "SHIER_ORGANIZER_FALLBACK_MODEL", "deepseek-flash"
+        ),
+        "failures_to_fallback": _int_env(
+            "SHIER_ORGANIZER_FAILURES_TO_FALLBACK", 3
+        ),
+        "monthly_cap_usd": _float_env("SHIER_ORGANIZER_MONTHLY_CAP_USD", 3.0),
+    }
+
+
+ORGANIZING_JUDGE = _organizing_judge_config()
+
 # ---------- 预算配置 ----------
 MONTHLY_BUDGET_USD = 5.0  # 每月工具账本预算：5 美元（BOOS 2026-11-11 定：只算工具的钱）
 BUDGET_WARN_RATIO = 1.0  # 到预算 100%（$5）时才提醒，永不自动停（BOOS 2026-11-08 定）

@@ -24,10 +24,20 @@ from datetime import datetime, timezone
 
 logger = logging.getLogger(__name__)
 
-ORGANIZE_MONTHLY_CAP_USD = 3.0
-PRIMARY_MODEL = "deepseek-v4-pro"
-FALLBACK_MODEL = "deepseek-flash"
-FAILURES_TO_FALLBACK = 3
+# 主备模型名、失败阈值、月度上限：2026-12-01 起从 config.py 的
+# ORGANIZING_JUDGE 读（工具层块顺带项，纯配置搬家，默认值与原来
+# 写死的值严格一致，行为不变）。config 读不出来时回落到原来的
+# 字面量，绝不让配置问题把整理路由搞崩。常量名保留——测试和
+# 调用方一直 import 这四个名字。
+try:
+    from config import ORGANIZING_JUDGE as _ORGANIZING_JUDGE
+except Exception:  # noqa: BLE001 - 配置读不出来就用原默认值
+    _ORGANIZING_JUDGE = {}
+
+ORGANIZE_MONTHLY_CAP_USD = float(_ORGANIZING_JUDGE.get("monthly_cap_usd", 3.0))
+PRIMARY_MODEL = str(_ORGANIZING_JUDGE.get("primary_model", "deepseek-v4-pro"))
+FALLBACK_MODEL = str(_ORGANIZING_JUDGE.get("fallback_model", "deepseek-flash"))
+FAILURES_TO_FALLBACK = int(_ORGANIZING_JUDGE.get("failures_to_fallback", 3))
 
 TIER_PRIMARY = "primary"
 TIER_FALLBACK = "fallback"
