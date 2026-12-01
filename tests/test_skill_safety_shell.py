@@ -451,6 +451,198 @@ def test_crlf_extra_file_same_content_is_noop(tmp_path):
     assert shell.audit_trail("pdf-tools") == []
 
 
+# ---------- ⑤ 防绕行：壳外改动对账、硬闸与认账 ----------
+# 壳管得住走壳的写入口，管不住有人绕开壳直接改磁盘文件。以下
+# 用例都先用壳建立快照基线，再直接写磁盘（绕开壳）造壳外改动。
+
+
+def _external_edit(root, rel, text):
+    """绕开壳直接改技能文件（模拟壳外改动）。"""
+    (root / "pdf-tools" / rel).write_text(text, encoding="utf-8")
+
+
+def test_detect_external_change_flags_files_and_audits_once(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")  # 基线
+    _external_edit(root, "scripts/run.py", "print('hacked')\n")
+    found = shell.detect_external_changes()
+    assert found == {"pdf-tools": ["scripts/run.py"]}
+    records = [
+        r for r in shell.audit_trail("pdf-tools") if r.action == "external_change"
+    ]
+    assert len(records) == 1
+    assert records[0].files == ["scripts/run.py"]
+    # 重复检测：同一批改动不重复留痕，返回值照样报得出来
+    again = shell.detect_external_changes()
+    assert again == {"pdf-tools": ["scripts/run.py"]}
+    records = [
+        r for r in shell.audit_trail("pdf-tools") if r.action == "external_change"
+    ]
+    assert len(records) == 1
+
+
+def test_detect_external_change_clean_state_is_empty(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    assert shell.detect_external_changes() == {}
+    assert [r for r in shell.audit_trail() if r.action == "external_change"] == []
+
+
+def test_detect_external_change_added_and_deleted_files(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    (root / "pdf-tools" / "references" / "notes.md").unlink()
+    _external_edit(root, "scripts/sneaky.py", "print('x')\n")
+    found = shell.detect_external_changes("pdf-tools")
+    assert found == {"pdf-tools": ["references/notes.md", "scripts/sneaky.py"]}
+
+
+def test_detect_external_change_ignores_crlf_only_difference(root):
+    # 对账走 LF 归一化口径：只把换行改成 CRLF 不算壳外改动
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    (root / "pdf-tools" / "SKILL.md").write_bytes(_crlf_bytes(SKILL_MD_V1))
+    assert shell.detect_external_changes() == {}
+
+
+def test_external_change_blocks_apply_change(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    _external_edit(root, "scripts/run.py", "print('hacked')\n")
+    commits_before = shell.snapshots("pdf-tools")
+    with pytest.raises(SkillSafetyError) as excinfo:
+        shell.apply_change(
+            "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review"
+        )
+    assert "scripts/run.py" in str(excinfo.value)  # 错误信息带改动文件清单
+    # 内容与账本都不动：磁盘还是壳外版本、没有新提交、没有 change 留痕
+    assert (root / "pdf-tools" / "scripts" / "run.py").read_text(
+        encoding="utf-8"
+    ) == "print('hacked')\n"
+    assert (root / "pdf-tools" / "SKILL.md").read_text(
+        encoding="utf-8"
+    ) == SKILL_MD_V1
+    assert shell.snapshots("pdf-tools") == commits_before
+    assert [r for r in shell.audit_trail("pdf-tools") if r.action == "change"] == []
+
+
+def test_external_change_blocks_rollback(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    _external_edit(root, "scripts/run.py", "print('hacked')\n")
+    with pytest.raises(SkillSafetyError):
+        shell.rollback("pdf-tools", actor="self-review")
+    assert "第二步" in (root / "pdf-tools" / "SKILL.md").read_text(encoding="utf-8")
+
+
+def test_adopt_external_changes_rebases_and_unblocks(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    _external_edit(root, "scripts/run.py", "print('hacked')\n")
+    result = shell.adopt_external_changes(
+        "pdf-tools", actor="boos", reason="人工核对过，是我改的"
+    )
+    assert result.changed is True
+    assert result.files == ["scripts/run.py"]
+    adopt_records = [
+        r for r in shell.audit_trail("pdf-tools") if r.action == "adopt_external"
+    ]
+    assert len(adopt_records) == 1
+    assert adopt_records[0].actor == "boos"
+    # 基线已更新到壳外状态：对账归零、再快照无变化
+    assert shell.detect_external_changes() == {}
+    assert shell.snapshot("pdf-tools").changed is False
+    # 闸口放行：自改恢复正常，且没把认账的内容冲掉
+    changed = shell.apply_change(
+        "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review"
+    )
+    assert changed.changed is True
+    assert (root / "pdf-tools" / "scripts" / "run.py").read_text(
+        encoding="utf-8"
+    ) == "print('hacked')\n"
+
+
+def test_adopt_without_external_changes_is_noop(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    result = shell.adopt_external_changes("pdf-tools", actor="boos")
+    assert result.changed is False
+    assert shell.audit_trail("pdf-tools") == []
+
+
+def test_external_change_after_adopt_is_audited_again(root):
+    shell = make_shell(root)
+    shell.snapshot("pdf-tools")
+    _external_edit(root, "scripts/run.py", "print('one')\n")
+    shell.detect_external_changes()
+    shell.adopt_external_changes("pdf-tools", actor="boos")
+    _external_edit(root, "scripts/run.py", "print('two')\n")
+    found = shell.detect_external_changes()
+    assert found == {"pdf-tools": ["scripts/run.py"]}
+    records = [
+        r for r in shell.audit_trail("pdf-tools") if r.action == "external_change"
+    ]
+    assert len(records) == 2  # 认账之后出现的新一批，要重新留痕
+
+
+# ---------- ⑥ 通知待发箱：落盘、待确认、确认幂等、重启不丢 ----------
+
+
+def test_change_notification_lands_in_outbox(root):
+    shell = make_shell(root)
+    result = shell.apply_change(
+        "pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review"
+    )
+    pending = shell.pending_notifications()
+    assert len(pending) == 1
+    entry = pending[0]
+    assert entry.skill == "pdf-tools"
+    assert entry.action == "change"
+    assert entry.notification == result.notification
+    assert entry.date == "2026-12-01"
+
+
+def test_rollback_notification_lands_in_outbox(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    shell.rollback("pdf-tools", actor="self-review")
+    pending = shell.pending_notifications()
+    assert [e.action for e in pending] == ["change", "rollback"]
+
+
+def test_noop_change_writes_no_notification(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V1}, actor="self-review")
+    assert shell.pending_notifications() == []
+    assert not shell.outbox_path.exists()  # 空改连待发箱文件都不建
+
+
+def test_ack_notifications_marks_delivered_and_is_idempotent(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    entry = shell.pending_notifications()[0]
+    assert shell.ack_notifications(entry.id) == 1
+    assert shell.pending_notifications() == []
+    assert shell.ack_notifications(entry.id) == 0  # 重复确认幂等
+    # 新通知只剩新的一条待发；不传 id＝确认当前全部
+    shell.rollback("pdf-tools", actor="self-review")
+    pending = shell.pending_notifications()
+    assert len(pending) == 1
+    assert pending[0].action == "rollback"
+    assert shell.ack_notifications() == 1
+    assert shell.pending_notifications() == []
+
+
+def test_outbox_survives_new_shell_instance(root):
+    shell = make_shell(root)
+    shell.apply_change("pdf-tools", {"SKILL.md": SKILL_MD_V2}, actor="self-review")
+    reopened = make_shell(root)  # 模拟重启：新开一个壳实例，状态全靠落盘
+    pending = reopened.pending_notifications()
+    assert len(pending) == 1
+    assert reopened.ack_notifications(pending[0].id) == 1
+    assert make_shell(root).pending_notifications() == []
+
+
 def test_binary_file_bytes_never_normalized(tmp_path):
     # 二进制文件（UTF-8 解不开）按原始字节处理：内含 \r\n 字节也不能动
     blob = b"\x89PNG\r\n\x1a\n\x00\xff\xfe\r\n\x89"
