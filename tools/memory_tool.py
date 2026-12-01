@@ -524,6 +524,48 @@ def _run_list_memories(args):
     }
 
 
+def _run_search_memories(args):
+    """按关键词/语义检索长期记忆（只读，工具层＋MCP 块件 3）。
+
+    包装记忆库已有的融合检索 store.search()（语义＋BM25＋图谱，
+    见 memory/sqlite_store.py），返回形状和提问前注入用的那份
+    一致：{count, memories: [{id, text, score, source, confirmed}]}。
+    口径：reinforce=False——模型主动查着看不等于“用上了”，
+    强化（刷新 last_used_at、沉底复活）只留给提问前注入那条路；
+    include_history=False——只查活记忆，不翻已作废的历史。
+    top_k 默认 5（BOOS 2026-11-20 定），上限 20 防一次捞爆上下文。"""
+    store, error = _store_or_error()
+    if error is not None:
+        return error
+    query = ((args or {}).get("query") or "").strip()
+    if not query:
+        return {"ok": False, "data": None, "error": "检索词是空的，没法查。"}
+    top_k = (args or {}).get("top_k") or 5
+    try:
+        top_k = max(1, min(20, int(top_k)))
+    except (TypeError, ValueError):
+        top_k = 5
+    try:
+        results = store.search(query, top_k=top_k, reinforce=False)
+    except Exception as exc:  # noqa: BLE001 - 检索失败也算执行失败
+        return {"ok": False, "data": None, "error": f"检索记忆失败：{exc}"}
+    entries = [
+        {
+            "id": (item or {}).get("id") or "",
+            "text": (item or {}).get("text") or "",
+            "score": (item or {}).get("score"),
+            "source": (item or {}).get("source"),
+            "confirmed": bool((item or {}).get("confirmed")),
+        }
+        for item in results or []
+    ]
+    return {
+        "ok": True,
+        "data": {"count": len(entries), "memories": entries},
+        "error": None,
+    }
+
+
 # “记住”直存时模型可能在句尾补一个日期标注（第三轮 #8）：
 # “后天要去体检（2026-11-24，周二）”——剥掉它再存，存的是原文本身。
 _ADD_DATE_ANNOTATION_RE = re.compile(
@@ -1201,6 +1243,43 @@ def register_memory_tools():
         risk_level="low",
         needs_confirmation=False,
         func=_run_list_memories,
+        replay_safe=True,
+        side_effect_free=True,
+    )
+    _register_one(
+        name="search_memories",
+        description=(
+            "按关键词/语义在长期记忆里检索最相关的几条（语义＋关键词＋"
+            "联想融合检索）。聊到某个话题、需要想起 BOOS 以前说过什么时"
+            "调它，比 list_memories 全量翻列表准。query 是要查的话题，"
+            "top_k 是最多返回几条（默认 5）。返回 {count, memories: "
+            "[{id, text, score, source, confirmed}]}。"
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "要查的话题/关键词",
+                    "minLength": 1,
+                    "maxLength": 500,
+                },
+                "top_k": {
+                    "type": "integer",
+                    "description": "最多返回几条（默认 5，最多 20）",
+                    "minimum": 1,
+                    "maximum": 20,
+                },
+            },
+            "required": ["query"],
+        },
+        output=(
+            "成功时 data 是 {count, memories: [{id, text, score, source, "
+            "confirmed}]}；失败时 ok 为 false，error 里写原因。"
+        ),
+        risk_level="low",
+        needs_confirmation=False,
+        func=_run_search_memories,
         replay_safe=True,
         side_effect_free=True,
     )

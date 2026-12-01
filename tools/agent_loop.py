@@ -61,7 +61,11 @@ from config import MODEL_CONFIG
 from tasks.task_store import make_task
 from tools.search import SearchService
 from tools.calc_tool import register_calc_tools
+from tools.command_tool import register_command_tools
+from tools.fetch_tool import register_fetch_tool
+from tools.file_tool import register_file_tools
 from tools.memory_tool import register_memory_tools
+from tools.timer_tool import register_timer_tools
 from tools.search_tool import register_search_tool, set_search_service
 from tools.timing import Timer
 from tools.tool_gateway import ToolGateway
@@ -83,7 +87,11 @@ TOOL_RESULT_MAX_CHARS = 8000
 # 永远串行——尤其 delete_memory 的 57 号锚点校验，绝不能被并行
 # 绕过去。只读先跑、写后跑，保证同一轮里“先查后改”的顺序；
 # 结果按原来的 tool_call_id 顺序拼回消息历史。
-READONLY_TOOL_NAMES = frozenset({"search", "list_memories", "calculate", "calendar_count"})
+READONLY_TOOL_NAMES = frozenset({
+    "search", "list_memories", "search_memories", "calculate",
+    "calendar_count", "read_file", "list_files", "file_info",
+    "list_timers", "fetch_url",
+})
 # 并行跑只读调用时最多几个线程：搜索是网络等待，3 个够用；
 # 再多对 Tavily/AnySearch 的配额和限速都没好处。
 PARALLEL_MAX_WORKERS = 3
@@ -442,6 +450,12 @@ class AgentLoop:
         # 常识 P0（2026-11-13）：本地计算工具也登记一次（算术/日历，
         # 重复调不报错）——精确数字不许心算，必须调工具。
         register_calc_tools()
+        # 工具层＋MCP 块（2026-12-01）：文件/终端上架、通用定时器、
+        # Firecrawl 抓取工具也登记一次（重复调都不报错）。
+        register_file_tools()
+        register_command_tools()
+        register_timer_tools()
+        register_fetch_tool()
 
     # ---------- 进度 ----------
 
