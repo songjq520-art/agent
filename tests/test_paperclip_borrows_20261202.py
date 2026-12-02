@@ -533,3 +533,112 @@ def test_exam_skill_name_must_match_dir(tmp_path):
         evals.run_skill_evals(
             skill_dir, lambda text: "x", archive_dir=tmp_path / "arch"
         )
+
+
+# ================= 贵妃 letter38 复验回归（F1/F2） =================
+
+def test_update_status_claimed_ticket_rejects_none_actor(store):
+    """F1：认领中的工单，actor=None 改状态必须被拒——工具层
+    actor 缺省就是 None，None 放行等于默认路径绕过认领锁；
+    认领人本人可改，非认领人照旧被拒。"""
+    tid = store.create("认领中禁匿名改", WHY)["id"]
+    store.claim_task(tid, "shier")
+    with pytest.raises(ValueError):
+        store.update_status(tid, "in_progress")  # actor=None
+    with pytest.raises(ValueError):
+        store.update_status(tid, "in_progress", actor="guifei")
+    ticket = store.update_status(tid, "in_progress", actor="shier")
+    assert ticket["status"] == "in_progress"
+
+
+def test_update_status_unclaimed_ticket_allows_none_actor(store):
+    """F1 边界：没有认领的工单，actor=None 仍可改状态
+    （系统流转不受影响）。"""
+    tid = store.create("没人认领的单", WHY)["id"]
+    ticket = store.update_status(tid, "in_progress")
+    assert ticket["status"] == "in_progress"
+
+
+def test_update_status_expired_claim_allows_none_actor(store):
+    """F1 边界：认领已过期的工单，actor=None 也可改状态
+    （陈锁不挡系统流转）。"""
+    tid = store.create("认领过期匿名改", WHY)["id"]
+    t0 = 1_700_000_000.0  # 2023 年，认领 60 秒后早已过期
+    store.claim_task(tid, "shier", ttl_seconds=60, now=t0)
+    ticket = store.update_status(tid, "in_progress")
+    assert ticket["status"] == "in_progress"
+
+
+def test_promotion_blocked_when_injected_exam_differs_from_disk(tmp_path):
+    """F2：exam= 直传一份与磁盘不同的送分题，跑题全过的成绩单
+    转正必须判不过——成绩单绑的必须是实考的那份题，而实考的
+    不是磁盘上这份。"""
+    disk_exam = {
+        "skill": "demo-skill", "version": 1,
+        "cases": [{"id": "hard", "input": "难题",
+                   "checks": [{"type": "contains", "text": "正确答案"}]}],
+    }
+    skill_dir = _make_skill(tmp_path, disk_exam)
+    easy_exam = {
+        "skill": "demo-skill", "version": 1,
+        "cases": [{"id": "easy", "input": "送分题",
+                   "checks": [{"type": "contains", "text": "随便"}]}],
+    }
+    archive = tmp_path / "arch"
+    report = evals.run_skill_evals(
+        skill_dir, lambda text: "随便答点什么",
+        archive_dir=archive, exam=easy_exam,
+    )
+    assert report["all_passed"] is True  # 送分题当然全过
+    assert report["exam_hash"] == evals.exam_content_hash(easy_exam)
+    check = evals.check_promotion_readiness(skill_dir, archive_dir=archive)
+    assert check["ok"] is False
+    assert "不一致" in check["reason"]
+
+
+def test_report_exam_hash_matches_disk_exam(tmp_path):
+    """F2 正向：用磁盘真题跑，成绩单的 exam_hash 必须等于当前
+    磁盘考题的哈希，转正检查放行。"""
+    exam = {
+        "skill": "demo-skill", "version": 1,
+        "cases": [{"id": "c", "input": "i",
+                   "checks": [{"type": "contains", "text": "x"}]}],
+    }
+    skill_dir = _make_skill(tmp_path, exam)
+    archive = tmp_path / "arch"
+    report = evals.run_skill_evals(
+        skill_dir, lambda text: "x", archive_dir=archive
+    )
+    assert report["all_passed"] is True
+    assert report["exam_hash"] == evals.exam_content_hash(
+        evals.load_exam(skill_dir)
+    )
+    check = evals.check_promotion_readiness(skill_dir, archive_dir=archive)
+    assert check["ok"] is True
+
+
+def test_promotion_blocked_for_legacy_report_without_exam_hash(tmp_path):
+    """F2：没有 exam_hash 的旧成绩单一律判不过（安全方向）——
+    证明不了当时考的是哪份题。"""
+    import json
+
+    exam = {
+        "skill": "demo-skill", "version": 1,
+        "cases": [{"id": "c", "input": "i",
+                   "checks": [{"type": "contains", "text": "x"}]}],
+    }
+    skill_dir = _make_skill(tmp_path, exam)
+    archive = tmp_path / "arch"
+    report = evals.run_skill_evals(
+        skill_dir, lambda text: "x", archive_dir=archive
+    )
+    assert report["all_passed"] is True
+    files = list(archive.glob("demo-skill-*.json"))
+    assert len(files) == 1
+    saved = json.loads(files[0].read_text(encoding="utf-8"))
+    assert "exam_hash" in saved
+    del saved["exam_hash"]  # 手工删掉，模拟旧成绩单
+    files[0].write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+    check = evals.check_promotion_readiness(skill_dir, archive_dir=archive)
+    assert check["ok"] is False
+    assert "exam_hash" in check["reason"]

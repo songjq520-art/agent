@@ -60,6 +60,18 @@ def skill_content_hash(skill_dir):
     return digest.hexdigest()
 
 
+def exam_content_hash(exam):
+    """实际用的那份考题的内容哈希：exam 字典规范化 JSON
+    （json.dumps(exam, sort_keys=True, ensure_ascii=False)）的
+    sha256。成绩单记下它（字段 exam_hash），转正检查时从技能
+    目录 load_exam 加载当前考题、算同样的哈希比对——保证
+    「考的题」和「转正时绑的题」是同一份（贵妃 letter38 F2：
+    以前成绩单只记磁盘文件哈希，exam= 直传另一份题跑出来的
+    成绩单照样盖磁盘题的哈希，考的和绑的不是一份）。"""
+    canonical = json.dumps(exam, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 # ---------- 考题加载 ----------
 
 def load_exam(skill_dir):
@@ -228,7 +240,10 @@ def run_skill_evals(skill_dir, executor, archive_dir=None, exam=None):
     archive_dir：成绩单存哪，不传用 default_archive_dir()。
     exam：直接传考题字典（测试/调用方已加载时用），不传从
     技能目录读 evals.json。直传的考题同样过 _validate_exam
-    全套校验，不许绕过校验（空 checks 之类直接报错）。"""
+    全套校验，不许绕过校验（空 checks 之类直接报错）。
+    成绩单除 content_hash（磁盘文件哈希）外，还记 exam_hash
+    ——实际用的这份 exam 的内容哈希；转正检查拿它和当前
+    磁盘考题比对，直传另一份题跑出的成绩单过不了转正。"""
     skill_dir = Path(skill_dir)
     if exam is None:
         exam = load_exam(skill_dir)
@@ -260,6 +275,7 @@ def run_skill_evals(skill_dir, executor, archive_dir=None, exam=None):
         "skill": skill_name,
         "skill_dir": str(skill_dir),
         "content_hash": content_hash,
+        "exam_hash": exam_content_hash(exam),
         "exam_version": exam.get("version"),
         "ran_at": _now_iso(),
         "total": len(case_results),
@@ -323,10 +339,14 @@ def check_promotion_readiness(skill_dir, archive_dir=None):
     """转正前检查：这个技能现在够不够格转正（只查考题这一关）。
 
     返回 {"ok": bool, "reason": str, "report": 成绩单或 None}。
-    不许转正的三种情况，各自说清原因：
+    不许转正的情况，各自说清原因：
     - 没有成绩单（从没跑过考题，或技能目录/SKILL.md 不在）；
+    - 成绩单没有 exam_hash（旧成绩单，证明不了当时考的是
+      哪份题——安全方向，一律重跑）；
     - 最近一次没全过（带分数）；
-    - 技能内容在上次考题后改过（哈希对不上，成绩单过期）。
+    - 技能内容在上次考题后改过（文件哈希对不上，成绩单过期）；
+    - 成绩单考的题与当前考题不是一份（exam_hash 对不上：
+      当时直传的是另一份题，或考后换了题）。
     本函数只做检查，不改任何转正流程——接线等后续拍板。"""
     skill_dir = Path(skill_dir)
     skill_md = skill_dir / "SKILL.md"
@@ -346,12 +366,42 @@ def check_promotion_readiness(skill_dir, archive_dir=None):
             ),
             "report": None,
         }
+    if not report.get("exam_hash"):
+        return {
+            "ok": False,
+            "reason": (
+                f"技能 {skill_dir.name} 的成绩单没有 exam_hash"
+                "（旧成绩单），证明不了当时考的就是现在这份题，须重跑考题。"
+            ),
+            "report": report,
+        }
     if report.get("content_hash") != skill_content_hash(skill_dir):
         return {
             "ok": False,
             "reason": (
                 f"技能 {skill_dir.name} 的内容在上次考题"
                 f"（{report.get('ran_at')}）之后改过，成绩单已过期，须重跑考题。"
+            ),
+            "report": report,
+        }
+    try:
+        current_exam = load_exam(skill_dir)
+    except ValueError as exc:
+        return {
+            "ok": False,
+            "reason": (
+                f"技能 {skill_dir.name} 当前考题加载失败（{exc}），"
+                "无法核对成绩单考的题，须先修好考题再重跑。"
+            ),
+            "report": report,
+        }
+    if report.get("exam_hash") != exam_content_hash(current_exam):
+        return {
+            "ok": False,
+            "reason": (
+                f"技能 {skill_dir.name} 的成绩单考的题与当前考题不一致"
+                "（当时直传的是另一份题，或考后换了题），"
+                "须用当前考题重跑。"
             ),
             "report": report,
         }

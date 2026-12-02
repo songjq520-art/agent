@@ -223,9 +223,11 @@ class TicketStore:
         - 工单有未过期认领时，只有认领人（actor==认领的
           worker_id）能改它的状态，非认领人抛 ValueError——
           不然认领锁形同虚设（别人顺手标个 done 就把活关了）。
-          actor=None 视为系统调用（工具层 actor 是可选参数、
-          内部可信调用方可以不带），跳过认领人校验，但转移表
-          照样管（终态对谁都不可逆）。
+          actor=None 一律拒绝：工具层 actor 是可选参数、缺省
+          就是 None，None 若也放行，等于默认路径绕过认领锁
+          （贵妃 letter38 F1）。没有认领、或认领已过期时，
+          actor=None 仍可改状态（系统流转不受影响）；转移表
+          对所有人照样管（终态对谁都不可逆）。
         done/cancelled 时认领自动释放（history 留痕）。返回改好
         的工单；工单不存在抛 ValueError。"""
         if status not in TICKET_STATUSES:
@@ -247,12 +249,18 @@ class TicketStore:
             claim = ticket.get("claim")
             if (
                 claim
-                and actor is not None
                 and not self._claim_expired(ticket, now_epoch)
                 and actor != claim.get("worker_id")
             ):
+                holder = claim.get("worker_id")
+                if actor is None:
+                    raise ValueError(
+                        f"这张单正被 {holder} 认领，改状态必须带 actor"
+                        "且必须是认领人本人：不带 actor 的调用不许"
+                        "动认领中的单。"
+                    )
                 raise ValueError(
-                    f"这张单正被 {claim.get('worker_id')} 认领，"
+                    f"这张单正被 {holder} 认领，"
                     f"{actor} 不能改它的状态（认领没过期，先等人家干完或释放）。"
                 )
             ticket["status"] = status
