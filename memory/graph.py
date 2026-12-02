@@ -498,6 +498,9 @@ class MemoryGraph:
 
         时间是 ISO 字符串（和账本 ts 同格式，字符串比较即可）。
         valid_at 为空按「一直成立」算，invalid_at 为空按「还没废」算。
+        invalid_at 是 INVALID_TS_UNKNOWN 占位（确知失效、时刻不明）
+        时，任何时间点都不算成立——占位串不许参与字符串比较，
+        否则恒大于 ISO 时间、会把死边判活。
         """
         if not when:
             return []
@@ -507,6 +510,8 @@ class MemoryGraph:
                 continue
             valid_at = edge.get("valid_at")
             invalid_at = edge.get("invalid_at")
+            if invalid_at == INVALID_TS_UNKNOWN:
+                continue
             if valid_at and str(valid_at) > str(when):
                 continue
             if invalid_at and str(when) >= str(invalid_at):
@@ -576,10 +581,11 @@ class MemoryGraph:
         无关——任一记忆端点失效（superseded / deleted）整边即失效；
         只有全部记忆端点都是 current 时才清零 invalid_at；端点里有
         dormant（衰减标签，不是失效）或状态未知时不动这条边。
-        失效时间优先用 invalid_ts_by_key 给的事件时间；拿不到时退用
-        边自己的 valid_at，再没有就写 INVALID_TS_UNKNOWN 占位——
-        总之不许写 None 把已失效的边留成“有效”（检索只看
-        invalid_at 有没有值）。
+        失效时间优先用 invalid_ts_by_key 给的事件时间；拿不到就写
+        INVALID_TS_UNKNOWN 占位（确知失效、时刻不明）——不许拿边
+        自己的 valid_at 冒充失效时间（那会让边在自己的有效期内就
+        从时间点回查里消失），更不许写 None 把已失效的边留成
+        “有效”（检索只看 invalid_at 有没有值）。
         同步里有效性变过的记忆，其共现边权重按现行有效记忆重算（D2）。
         """
         invalid_ts_by_key = invalid_ts_by_key or {}
@@ -612,7 +618,7 @@ class MemoryGraph:
                             ts = invalid_ts_by_key[key]
                             break
                     if ts is None:
-                        ts = edge.get("valid_at") or INVALID_TS_UNKNOWN
+                        ts = INVALID_TS_UNKNOWN
                     edge["invalid_at"] = ts
                 # 失效端点牵连的共现权重都要重算（哪怕这条边之前
                 # 就已经标了失效——权重可能从没跟着纠正过）。

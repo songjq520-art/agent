@@ -14,6 +14,7 @@ from memory import ledger as _ledger
 from memory.graph import (
     EDGE_COOCCURS,
     GRAPH_VERSION,
+    INVALID_TS_UNKNOWN,
     MemoryGraph,
     entity_node_id,
 )
@@ -274,3 +275,37 @@ def test_d5_snapshot_current_version_loads(tmp_path):
     g2 = MemoryGraph(path)
     assert g2.load() is True
     assert set(g2.nodes) == set(g.nodes)
+
+
+# ---------- D1 残留：占位失效时间在 edges_at 里的口径 ----------
+
+def test_d1_unknown_invalid_ts_excluded_at_any_time():
+    """失效时间不明（占位）时，边在任何时间点回查都不算成立。
+
+    占位串 'unknown' 参与字符串比较恒大于 ISO 时间，旧口径会把
+    死边在所有时间点判活；且旧兜底拿 valid_at 冒充失效时间，
+    会让边在自己的有效期内就从回查里消失。两个毛病一起钉死：
+    没事件时间就只许写占位，且占位边在 edges_at 里恒不成立。
+    """
+    g = _two_mem_graph("kOld", "kNew", kind="supersede")
+    states = {
+        "kOld": _ledger.LEDGER_STATE_SUPERSEDED,
+        "kNew": _ledger.LEDGER_STATE_CURRENT,
+    }
+    g.sync_validity(states)  # 不给 invalid_ts_by_key，走占位
+    edge = _relation_edge(g)
+    assert edge["invalid_at"] == INVALID_TS_UNKNOWN
+    for when in (T1, T2, "2027-01-01T00:00:00+08:00"):
+        assert all(e["kind"] != "supersede" for e in g.edges_at(when))
+
+
+def test_d1_edges_at_real_invalid_ts_window():
+    """有真实失效时间时，时间点回查在窗口内成立、窗口外不成立。"""
+    g = _two_mem_graph("kOld", "kNew", kind="supersede")
+    states = {
+        "kOld": _ledger.LEDGER_STATE_SUPERSEDED,
+        "kNew": _ledger.LEDGER_STATE_CURRENT,
+    }
+    g.sync_validity(states, invalid_ts_by_key={"kOld": T2})
+    assert any(e["kind"] == "supersede" for e in g.edges_at(T1))
+    assert all(e["kind"] != "supersede" for e in g.edges_at(T2))
