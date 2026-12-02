@@ -189,12 +189,14 @@ def main():
     from tools.memory_tool import register_memory_tools
     from tools.reach_tool import register_reach_tools
     from tools.search_tool import register_search_tool
+    from tools.ticket_tool import register_ticket_tools
 
     register_search_tool()
     register_memory_tools()
     register_calc_tools()
     register_fetch_tool()
     register_reach_tools()
+    register_ticket_tools()
     MCPServer().serve_stdio()
 
 

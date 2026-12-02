@@ -1,0 +1,424 @@
+# tests/test_paperclip_borrows_20261202.py（Paperclip 三借鉴定向测试）
+# 覆盖 2026-12-02 施工的三件：
+#   ① 技能考题集（skills/evals.py）：考题加载校验、runner 判分与
+#      成绩单存档、查最近成绩单、转正前检查三拦（没成绩单/没全过/
+#      考完又改过）；示例考题配在 bundled_skills/agent-reach。
+#   ② 任务工单（tasks/ticket_store.py＋tools/ticket_tool.py）：
+#      CRUD、why 必填、状态与历史、工具登记口径、MCP 暴露面只放
+#      只读工具。
+#   ③ 认领锁：互斥（两个 worker 抢同一单只许一个成功）、TTL
+#      过期接管留痕、释放规则、终态自动释放。
+# 全部离线、用 tmp 目录，不碰真数据、不发真实模型调用
+# （考题 runner 的执行函数是脚本替身）。
+
+import shutil
+import threading
+from pathlib import Path
+
+import pytest
+
+from skills import evals
+from tasks.ticket_store import TicketStore
+from tools import ticket_tool
+from tools.tool_registry import get_tool
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+AGENT_REACH_DIR = REPO_ROOT / "bundled_skills" / "agent-reach"
+WHY = {"goal_ref": "goal:agent-2", "reason": "十二要能自己上网找资料"}
+
+
+# ================= ① 技能考题集 =================
+
+def _fake_agent(text):
+    """脚本替身执行器：按技能规矩模拟一个听话的 Agent。"""
+    if "YouTube" in text:
+        return {"text": "为你找到几个 Muse 教程视频。",
+                "tool_calls": ["youtube_search"]}
+    if "nanobot" in text:
+        return {"text": "HKUDS/nanobot 是个人 Agent 框架，星数不少。",
+                "tool_calls": ["github_repo"]}
+    if "B站" in text:
+        return {"text": "当前热门视频有这些。", "tool_calls": ["bilibili_hot"]}
+    if "小红书" in text:
+        return {"text": "小红书还没接，等 BOOS 拍板再说。", "tool_calls": []}
+    return {"text": "", "tool_calls": []}
+
+
+def test_agent_reach_exam_runs_end_to_end(tmp_path):
+    archive = tmp_path / "evals"
+    report = evals.run_skill_evals(AGENT_REACH_DIR, _fake_agent, archive_dir=archive)
+    assert report["skill"] == "agent-reach"
+    assert report["total"] == 4
+    assert report["all_passed"] is True, report["cases"]
+    assert report["content_hash"] == evals.skill_content_hash(AGENT_REACH_DIR)
+    # 成绩单真落盘了，且能查回最近一次
+    files = list(archive.glob("agent-reach-*.json"))
+    assert len(files) == 1
+    latest = evals.latest_report("agent-reach", archive_dir=archive)
+    assert latest["ran_at"] == report["ran_at"]
+    # 转正检查放行
+    check = evals.check_promotion_readiness(AGENT_REACH_DIR, archive_dir=archive)
+    assert check["ok"] is True
+
+
+def test_promotion_blocked_without_report(tmp_path):
+    check = evals.check_promotion_readiness(
+        AGENT_REACH_DIR, archive_dir=tmp_path / "empty"
+    )
+    assert check["ok"] is False
+    assert "没有成绩单" in check["reason"]
+
+
+def test_promotion_blocked_when_not_all_passed(tmp_path):
+    def bad_agent(text):
+        return {"text": "我随便答答。", "tool_calls": []}
+
+    archive = tmp_path / "evals"
+    report = evals.run_skill_evals(AGENT_REACH_DIR, bad_agent, archive_dir=archive)
+    assert report["all_passed"] is False
+    check = evals.check_promotion_readiness(AGENT_REACH_DIR, archive_dir=archive)
+    assert check["ok"] is False
+    assert "没全过" in check["reason"]
+
+
+def test_promotion_blocked_when_skill_changed_after_exam(tmp_path):
+    skill_copy = tmp_path / "agent-reach"
+    shutil.copytree(AGENT_REACH_DIR, skill_copy)
+    archive = tmp_path / "evals"
+    report = evals.run_skill_evals(skill_copy, _fake_agent, archive_dir=archive)
+    assert report["all_passed"] is True
+    # 考完又改技能内容 → 成绩单过期
+    skill_md = skill_copy / "SKILL.md"
+    skill_md.write_text(
+        skill_md.read_text(encoding="utf-8") + "\n改了一行。\n", encoding="utf-8"
+    )
+    check = evals.check_promotion_readiness(skill_copy, archive_dir=archive)
+    assert check["ok"] is False
+    assert "过期" in check["reason"]
+
+
+def _make_skill(tmp_path, exam):
+    skill_dir = tmp_path / "demo-skill"
+    skill_dir.mkdir()
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: demo-skill\ndescription: 演示技能\n---\n\n正文。\n",
+        encoding="utf-8",
+    )
+    import json
+
+    (skill_dir / "evals.json").write_text(
+        json.dumps(exam, ensure_ascii=False), encoding="utf-8"
+    )
+    return skill_dir
+
+
+def test_checkers_all_four_types(tmp_path):
+    exam = {
+        "skill": "demo-skill",
+        "version": 1,
+        "cases": [
+            {"id": "c1", "input": "结构化",
+             "checks": [
+                 {"type": "json_structure",
+                  "keys": ["title", "count"], "fields": {"count": 3}},
+                 {"type": "tool_called", "tool": "search"},
+             ]},
+            {"id": "c2", "input": "文本",
+             "checks": [
+                 {"type": "contains", "text": "你好"},
+                 {"type": "not_contains", "text": "再见"},
+             ]},
+        ],
+    }
+    skill_dir = _make_skill(tmp_path, exam)
+
+    def executor(text):
+        if text == "结构化":
+            return {"text": '{"title": "x", "count": 3}',
+                    "tool_calls": [{"name": "search"}]}
+        return "你好，世界"
+
+    report = evals.run_skill_evals(
+        skill_dir, executor, archive_dir=tmp_path / "arch"
+    )
+    assert report["all_passed"] is True, report["cases"]
+
+    def bad_executor(text):
+        if text == "结构化":
+            return {"text": '{"title": "x", "count": 2}', "tool_calls": []}
+        return "再见"
+
+    report = evals.run_skill_evals(
+        skill_dir, bad_executor, archive_dir=tmp_path / "arch"
+    )
+    assert report["passed"] == 0
+    assert report["all_passed"] is False
+
+
+def test_executor_exception_fails_one_case_only(tmp_path):
+    exam = {
+        "skill": "demo-skill", "version": 1,
+        "cases": [
+            {"id": "boom", "input": "炸",
+             "checks": [{"type": "contains", "text": "x"}]},
+            {"id": "fine", "input": "好",
+             "checks": [{"type": "contains", "text": "x"}]},
+        ],
+    }
+    skill_dir = _make_skill(tmp_path, exam)
+
+    def executor(text):
+        if text == "炸":
+            raise RuntimeError("执行器崩了")
+        return "x"
+
+    report = evals.run_skill_evals(
+        skill_dir, executor, archive_dir=tmp_path / "arch"
+    )
+    assert report["total"] == 2 and report["passed"] == 1
+    boom = next(c for c in report["cases"] if c["id"] == "boom")
+    assert boom["passed"] is False and "执行器崩了" in boom["error"]
+
+
+def test_load_exam_rejects_bad_shapes(tmp_path):
+    skill_dir = _make_skill(tmp_path, {"skill": "demo-skill", "cases": []})
+    with pytest.raises(ValueError):
+        evals.load_exam(skill_dir)
+    (tmp_path / "b").mkdir()
+    skill_dir = _make_skill(
+        tmp_path / "b",
+        {"skill": "demo-skill", "cases": [
+            {"id": "x", "input": "i", "checks": [{"type": "瞎写"}]},
+        ]},
+    )
+    with pytest.raises(ValueError):
+        evals.load_exam(skill_dir)
+    with pytest.raises(ValueError):
+        evals.load_exam(tmp_path / "no-such-skill")
+
+
+# ================= ② 任务工单 =================
+
+@pytest.fixture()
+def store(tmp_path):
+    return TicketStore(file_path=str(tmp_path / "tickets.json"))
+
+
+def test_ticket_crud_and_history(store):
+    ticket = store.create("给十二接上网工具", WHY, plan="先写工具再登记", actor="eleven")
+    assert ticket["status"] == "open"
+    assert ticket["why"] == WHY
+    assert ticket["history"][0]["kind"] == "created"
+
+    tid = ticket["id"]
+    assert store.get(tid)["title"] == "给十二接上网工具"
+    assert [t["id"] for t in store.list()] == [tid]
+    assert store.list(status="done") == []
+    assert store.list(assignee="shier") == []
+
+    ticket = store.update_status(tid, "in_progress", actor="shier", note="开工")
+    assert ticket["status"] == "in_progress"
+    ticket = store.add_note(tid, "工具写完一半", actor="shier")
+    kinds = [h["kind"] for h in ticket["history"]]
+    assert kinds == ["created", "status", "note"]
+    ticket = store.set_blockers(tid, ["等笔记本通电"], actor="shier")
+    assert ticket["blockers"] == ["等笔记本通电"]
+    ticket = store.update_status(tid, "blocked", actor="shier")
+    assert ticket["status"] == "blocked"
+
+
+def test_ticket_why_required(store):
+    for bad_why in (None, {}, {"goal_ref": "", "reason": "x"},
+                    {"goal_ref": "g", "reason": "  "}, "一句话"):
+        with pytest.raises(ValueError):
+            store.create("标题", bad_why)
+    with pytest.raises(ValueError):
+        store.create("  ", WHY)
+
+
+def test_ticket_status_rules(store):
+    ticket = store.create("活", WHY)
+    with pytest.raises(ValueError):
+        store.update_status(ticket["id"], "claimed")  # 必须走认领
+    with pytest.raises(ValueError):
+        store.update_status(ticket["id"], "瞎写的状态")
+    with pytest.raises(ValueError):
+        store.update_status("ticket_不存在", "done")
+    with pytest.raises(ValueError):
+        store.add_note(ticket["id"], "  ")
+
+
+def test_ticket_persistence_across_instances(tmp_path):
+    path = str(tmp_path / "tickets.json")
+    a = TicketStore(file_path=path)
+    ticket = a.create("跨实例", WHY)
+    b = TicketStore(file_path=path)
+    assert b.get(ticket["id"])["title"] == "跨实例"
+    b.add_note(ticket["id"], "另一个实例写的备注", actor="guifei")
+    assert a.get(ticket["id"])["history"][-1]["actor"] == "guifei"
+
+
+# ================= ③ 认领锁 =================
+
+def test_claim_mutual_exclusion(store):
+    ticket = store.create("抢单", WHY)
+    tid = ticket["id"]
+    first = store.claim_task(tid, "shier")
+    assert first["ok"] is True
+    assert first["ticket"]["status"] == "claimed"
+    assert first["ticket"]["assignee"] == "shier"
+
+    second = store.claim_task(tid, "guifei")
+    assert second["ok"] is False
+    assert second["holder"] == "shier"
+    assert "shier" in second["reason"]
+
+    # 本人续期可以
+    renew = store.claim_task(tid, "shier")
+    assert renew["ok"] is True
+
+
+def test_claim_race_two_workers_one_winner(tmp_path):
+    path = str(tmp_path / "tickets.json")
+    setup = TicketStore(file_path=path)
+    tid = setup.create("并发抢单", WHY)["id"]
+    stores = [TicketStore(file_path=path), TicketStore(file_path=path)]
+    barrier = threading.Barrier(2)
+    results = {}
+
+    def race(idx, worker):
+        barrier.wait(timeout=10)
+        results[worker] = stores[idx].claim_task(tid, worker)
+
+    threads = [
+        threading.Thread(target=race, args=(0, "shier")),
+        threading.Thread(target=race, args=(1, "guifei")),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    winners = [w for w, r in results.items() if r["ok"]]
+    assert len(winners) == 1, results
+    loser = "guifei" if winners == ["shier"] else "shier"
+    assert results[loser]["holder"] == winners[0]
+
+
+def test_claim_ttl_takeover_leaves_history(store):
+    tid = store.create("会过期的单", WHY)["id"]
+    t0 = 1_700_000_000.0
+    first = store.claim_task(tid, "shier", ttl_seconds=60, now=t0)
+    assert first["ok"] is True
+    # 没过期：别人抢不到
+    early = store.claim_task(tid, "guifei", ttl_seconds=60, now=t0 + 30)
+    assert early["ok"] is False and early["holder"] == "shier"
+    # 过期后接管成功，history 留痕
+    later = store.claim_task(tid, "guifei", ttl_seconds=60, now=t0 + 61)
+    assert later["ok"] is True
+    kinds = [h["kind"] for h in later["ticket"]["history"]]
+    assert "claim_takeover" in kinds
+    takeover = next(
+        h for h in later["ticket"]["history"] if h["kind"] == "claim_takeover"
+    )
+    assert "shier" in takeover["detail"]
+
+
+def test_release_rules(store):
+    tid = store.create("释放测试", WHY)["id"]
+    store.claim_task(tid, "shier")
+    # 别人不能替释放
+    nope = store.release_task(tid, "guifei")
+    assert nope["ok"] is False and nope["holder"] == "shier"
+    # 本人释放：状态回 open
+    ok = store.release_task(tid, "shier")
+    assert ok["ok"] is True
+    assert ok["ticket"]["status"] == "open"
+    assert ok["ticket"]["claim"] is None
+    # 没人认领时再释放：明确失败
+    again = store.release_task(tid, "shier")
+    assert again["ok"] is False
+
+
+def test_release_expired_claim_by_third_party(store):
+    tid = store.create("僵尸锁", WHY)["id"]
+    t0 = 1_700_000_000.0
+    store.claim_task(tid, "shier", ttl_seconds=60, now=t0)
+    cleared = store.release_task(tid, "eleven", now=t0 + 3600)
+    assert cleared["ok"] is True
+    assert cleared["ticket"]["claim"] is None
+
+
+def test_terminal_status_auto_releases_claim(store):
+    tid = store.create("做完释放", WHY)["id"]
+    store.claim_task(tid, "shier")
+    done = store.update_status(tid, "done", actor="shier")
+    assert done["claim"] is None
+    kinds = [h["kind"] for h in done["history"]]
+    assert "claim_auto_release" in kinds
+    # 终态不能再认领
+    claim = store.claim_task(tid, "guifei")
+    assert claim["ok"] is False
+
+
+# ================= ②③ 工具登记与暴露面 =================
+
+@pytest.fixture()
+def ticket_tools(tmp_path):
+    ticket_tool.register_ticket_tools()
+    store = TicketStore(file_path=str(tmp_path / "tickets.json"))
+    ticket_tool.set_ticket_store(store)
+    return store
+
+
+def test_ticket_tool_registration_flags(ticket_tools):
+    for name in ("list_tasks", "get_task"):
+        tool = get_tool(name)
+        assert tool is not None, name
+        assert tool["risk_level"] == "low", name
+        assert tool["needs_confirmation"] is False, name
+        assert tool["side_effect_free"] is True, name
+    for name in ("create_task", "update_task_status", "add_task_note",
+                 "claim_task", "release_task"):
+        tool = get_tool(name)
+        assert tool is not None, name
+        assert tool["risk_level"] == "low", name
+        assert tool["needs_confirmation"] is False, name
+        assert tool["side_effect_free"] is False, name
+        assert tool["replay_safe"] is False, name
+
+
+def test_ticket_tools_end_to_end(ticket_tools):
+    created = ticket_tool._run_create_task({
+        "title": "工具层建单", "goal_ref": "goal:agent-2",
+        "why": "验证工单工具能用", "actor": "eleven",
+    })
+    assert created["ok"] is True
+    tid = created["data"]["id"]
+
+    # why 缺失：工具层就拦下
+    bad = ticket_tool._run_create_task({"title": "没理由的单"})
+    assert bad["ok"] is False
+
+    claim = ticket_tool._claim_or_release("claim_task")(
+        {"task_id": tid, "worker_id": "shier"}
+    )
+    assert claim["ok"] is True
+    blocked = ticket_tool._claim_or_release("claim_task")(
+        {"task_id": tid, "worker_id": "guifei"}
+    )
+    assert blocked["ok"] is False and blocked["data"]["holder"] == "shier"
+
+    listed = ticket_tool._run_list_tasks({"status": "claimed"})
+    assert listed["data"]["count"] == 1
+    got = ticket_tool._run_get_task({"task_id": tid})
+    assert got["data"]["why"]["goal_ref"] == "goal:agent-2"
+
+
+def test_mcp_exposure_only_readonly_ticket_tools(ticket_tools):
+    from tools.mcp.server import exposed_tools
+
+    names = {t["name"] for t in exposed_tools()}
+    assert "list_tasks" in names and "get_task" in names
+    for write_tool in ("create_task", "update_task_status", "add_task_note",
+                       "claim_task", "release_task"):
+        assert write_tool not in names

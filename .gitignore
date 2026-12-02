@@ -45,6 +45,9 @@ memory/memories-backup-*.json
 tasks/tasks.json
 tasks/tasks.json.tmp
 tasks/tasks.json.lock
+# 任务工单数据（Paperclip 借鉴②③，本地运行数据，同上口径）
+tasks/tickets.json
+tasks/tickets.json.lock
 
 # 工具审计日志（只保存在本地，不上传）
 .audit/

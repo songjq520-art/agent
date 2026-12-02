@@ -67,6 +67,7 @@ from tools.reach_tool import register_reach_tools
 from tools.file_tool import register_file_tools
 from tools.memory_tool import register_memory_tools
 from tools.timer_tool import register_timer_tools
+from tools.ticket_tool import register_ticket_tools
 from tools.search_tool import register_search_tool, set_search_service
 from tools.timing import Timer
 from tools.tool_gateway import ToolGateway
@@ -460,6 +461,9 @@ class AgentLoop:
         # Agent-Reach 接入（2026-12-02）：上网找资料的只读工具
         # （YouTube/GitHub/Bilibili＋体检），重复调不报错。
         register_reach_tools()
+        # Paperclip 借鉴②③（2026-12-02）：任务工单（带为什么）
+        # ＋认领锁工具，重复调不报错。
+        register_ticket_tools()
 
     # ---------- 进度 ----------
 
