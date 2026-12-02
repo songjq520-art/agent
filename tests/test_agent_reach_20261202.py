@@ -177,6 +177,64 @@ def test_bilibili_explicit_empty_list_is_empty(monkeypatch):
         assert out["data"]["results"] == [], text
 
 
+def test_bilibili_nonempty_unrecognizable_list_falls_back_to_raw(monkeypatch):
+    # F3：列表非空但元素全不可识别（没有一条 dict）——认出 0 条
+    # 不等于没结果，回原文，不许误报 {"results": []}。
+    for payload in ([1, None], ["x"], {"data": [1, None]}):
+        monkeypatch.setattr(
+            reach_tool, "_run_cli",
+            lambda argv, timeout=60, p=payload: json.dumps(p, ensure_ascii=False),
+        )
+        out = reach_tool._bilibili_search({"query": "Muse"})
+        assert out["ok"] is True, payload
+        assert "raw_text" in out["data"], payload
+        assert "results" not in out["data"], payload
+
+
+def test_bilibili_mixed_list_keeps_recognized_items(monkeypatch):
+    # 混合列表：至少有一条可识别 dict 时，返回认出的条目，
+    # 不可识别的元素跳过即可。
+    payload = [{"title": "真条目", "bvid": "BV9zz"}, 1]
+    monkeypatch.setattr(
+        reach_tool, "_run_cli",
+        lambda argv, timeout=60: json.dumps(payload, ensure_ascii=False),
+    )
+    out = reach_tool._bilibili_search({"query": "Muse"})
+    assert out["ok"] is True
+    assert len(out["data"]["results"]) == 1
+    assert out["data"]["results"][0]["bvid"] == "BV9zz"
+
+
+def test_bilibili_failure_code_with_empty_data_falls_back_to_raw(monkeypatch):
+    # F4：带失败码但 data 是空列表——先判失败信号，回原文，
+    # 不许当成正常空结果。success/ok 明确为 False 同理。
+    for payload in (
+        {"code": -404, "message": "啥都木有", "data": []},
+        {"success": False, "data": []},
+        {"ok": False, "results": []},
+    ):
+        monkeypatch.setattr(
+            reach_tool, "_run_cli",
+            lambda argv, timeout=60, p=payload: json.dumps(p, ensure_ascii=False),
+        )
+        out = reach_tool._bilibili_hot({"limit": 5})
+        assert out["ok"] is True, payload
+        assert "raw_text" in out["data"], payload
+        assert "results" not in out["data"], payload
+
+
+def test_bilibili_success_code_with_empty_data_is_empty(monkeypatch):
+    # 成功码 + 空列表仍是正常的「结果为空」。
+    for payload in ({"code": 0, "data": []}, {"code": 200, "data": []}):
+        monkeypatch.setattr(
+            reach_tool, "_run_cli",
+            lambda argv, timeout=60, p=payload: json.dumps(p, ensure_ascii=False),
+        )
+        out = reach_tool._bilibili_search({"query": "Muse"})
+        assert out["ok"] is True, payload
+        assert out["data"]["results"] == [], payload
+
+
 def test_github_repo_rejects_bad_format(monkeypatch):
     def _boom(argv, timeout=60):
         raise AssertionError("格式不对就不许调 gh")

@@ -319,8 +319,13 @@ def _bilibili_items(text):
 
     认不出的形状一律回原文，绝不误报空结果：
     - 标量 JSON（null/数字/字符串/布尔）不是条目，回原文；
+    - dict 带失败信号（code 不是 0/200、success/ok 明确为
+      False）是平台错误——先判失败再看 data，哪怕 data 是
+      空列表也回原文，不许当成正常空结果；
     - dict 里 data/items/results 都不是列表（平台错误对象、
       data.result 这类嵌套形状）——拿不到条目，回原文；
+    - 列表非空但元素全不可识别（没有一条 dict）——认出 0 条
+      不等于没结果，回原文；
     - 只有明确的空列表（顶层 [] 或字段是 []）才算「结果为空」。"""
     try:
         payload = json.loads(text)
@@ -329,6 +334,10 @@ def _bilibili_items(text):
     if isinstance(payload, list):
         items = payload
     elif isinstance(payload, dict):
+        if "code" in payload and payload["code"] not in (0, 200, None):
+            return {"raw_text": text.strip()[:4000]}
+        if payload.get("success") is False or payload.get("ok") is False:
+            return {"raw_text": text.strip()[:4000]}
         items = None
         for key in ("data", "items", "results"):
             candidate = payload.get(key)
@@ -350,6 +359,8 @@ def _bilibili_items(text):
             "author": item.get("author") or item.get("owner") or "",
             "play_count": item.get("play") or item.get("view_count"),
         })
+    if items and not results:
+        return {"raw_text": text.strip()[:4000]}
     return {"results": results}
 
 
