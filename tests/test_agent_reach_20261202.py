@@ -1,0 +1,184 @@
+# tests/test_agent_reach_20261202.py（Agent-Reach 接入定向测试）
+# 覆盖 tools/reach_tool.py 的 7 个只读工具：登记口径（low/不确认/
+# 无副作用）、各上游输出的解析、字幕拼装、没装上游时的诚实报错、
+# Bilibili 防御解析（JSON 与原文回退）、配套技能文件的格式合法性。
+# 全部离线：上游 CLI 用替身（monkeypatch _run_cli/_run_cli_json），
+# 字幕下载用假 requests.get，不真调、不花钱。
+
+import json
+from pathlib import Path
+
+import pytest
+
+from tools import reach_tool
+from tools.audit import AuditLog
+from tools.tool_gateway import ToolGateway
+from tools.tool_registry import get_tool
+
+_REACH_TOOLS = (
+    "reach_doctor", "youtube_search", "youtube_video",
+    "github_search", "github_repo", "bilibili_search", "bilibili_hot",
+)
+
+
+@pytest.fixture()
+def gateway(tmp_path):
+    reach_tool.register_reach_tools()
+    return ToolGateway(audit_log=AuditLog(tmp_path / "audit.log"))
+
+
+def test_reach_tools_registered_readonly(gateway):
+    for name in _REACH_TOOLS:
+        tool = get_tool(name)
+        assert tool is not None, name
+        assert tool["risk_level"] == "low", name
+        assert tool["needs_confirmation"] is False, name
+        assert tool["side_effect_free"] is True, name
+        assert tool["replay_safe"] is True, name
+
+
+def test_youtube_search_parses(monkeypatch):
+    payload = {"entries": [
+        {"id": "abc", "title": "教程一", "duration": 61,
+         "channel": "频道甲", "view_count": 100},
+        {"id": "def", "title": "教程二",
+         "webpage_url": "https://www.youtube.com/watch?v=def"},
+        "坏条目",
+    ]}
+    monkeypatch.setattr(reach_tool, "_run_cli_json", lambda argv, timeout=60: payload)
+    out = reach_tool._youtube_search({"query": "Muse", "limit": 5})
+    assert out["ok"] is True
+    results = out["data"]["results"]
+    assert len(results) == 2
+    assert results[0]["url"] == "https://www.youtube.com/watch?v=abc"
+    assert results[1]["url"].endswith("watch?v=def")
+
+
+def test_youtube_video_with_transcript(monkeypatch):
+    payload = {
+        "title": "视频标题", "webpage_url": "https://youtu.be/x",
+        "uploader": "UP", "duration": 120, "view_count": 7,
+        "upload_date": "20261201", "description": "简介",
+        "automatic_captions": {
+            "en": [{"ext": "json3", "url": "https://caps.example/en"}],
+        },
+    }
+    monkeypatch.setattr(reach_tool, "_run_cli_json", lambda argv, timeout=60: payload)
+
+    class _Resp:
+        @staticmethod
+        def raise_for_status():
+            return None
+
+        @staticmethod
+        def json():
+            return {"events": [
+                {"segs": [{"utf8": "你好"}, {"utf8": "世界"}]},
+                {"segs": [{"utf8": "！"}]},
+            ]}
+
+    monkeypatch.setattr(reach_tool.requests, "get", lambda url, timeout=20: _Resp())
+    out = reach_tool._youtube_video({"url": "https://youtu.be/x"})
+    assert out["ok"] is True
+    assert out["data"]["transcript"] == "你好世界！"
+
+
+def test_youtube_video_without_captions_is_honest(monkeypatch):
+    payload = {"title": "无字幕", "description": "", "subtitles": {},
+               "automatic_captions": {}}
+    monkeypatch.setattr(reach_tool, "_run_cli_json", lambda argv, timeout=60: payload)
+    out = reach_tool._youtube_video({"url": "https://youtu.be/y"})
+    assert out["ok"] is True
+    assert out["data"]["transcript"] is None
+    assert "没有可用" in out["data"]["transcript_note"]
+
+
+def test_github_search_and_repo_parse(monkeypatch):
+    def fake_json(argv, timeout=60):
+        if argv[1] == "search":
+            return [{"nameWithOwner": "HKUDS/nanobot", "description": "个人 Agent",
+                     "stargazersCount": 50497, "url": "https://github.com/HKUDS/nanobot",
+                     "updatedAt": "2026-12-01"}]
+        return {"nameWithOwner": "HKUDS/nanobot", "description": "个人 Agent",
+                "stargazersCount": 50497, "forkCount": 8792,
+                "url": "https://github.com/HKUDS/nanobot",
+                "primaryLanguage": {"name": "Python"},
+                "licenseInfo": {"spdxId": "MIT"}, "updatedAt": "2026-12-01"}
+
+    monkeypatch.setattr(reach_tool, "_run_cli_json", fake_json)
+    found = reach_tool._github_search({"query": "personal agent"})
+    assert found["ok"] is True
+    assert found["data"]["results"][0]["stars"] == 50497
+    repo = reach_tool._github_repo({"repo": "HKUDS/nanobot"})
+    assert repo["ok"] is True
+    assert repo["data"]["language"] == "Python"
+    assert repo["data"]["license"] == "MIT"
+
+
+def test_bilibili_json_and_raw_fallback(monkeypatch):
+    monkeypatch.setattr(
+        reach_tool, "_run_cli",
+        lambda argv, timeout=60: json.dumps(
+            [{"title": "Muse 更新", "bvid": "BV1xx", "author": "某UP", "play": 42}]
+        ),
+    )
+    out = reach_tool._bilibili_search({"query": "Muse"})
+    assert out["ok"] is True
+    assert out["data"]["results"][0]["bvid"] == "BV1xx"
+
+    monkeypatch.setattr(
+        reach_tool, "_run_cli",
+        lambda argv, timeout=60: "1. 热门视频甲\n2. 热门视频乙\n",
+    )
+    hot = reach_tool._bilibili_hot({"limit": 5})
+    assert hot["ok"] is True
+    assert "热门视频甲" in hot["data"]["raw_text"]
+
+
+def test_missing_upstream_is_honest(monkeypatch):
+    monkeypatch.setattr(reach_tool.shutil, "which", lambda name: None)
+    out = reach_tool._youtube_search({"query": "x"})
+    assert out["ok"] is False
+    assert "没装 yt-dlp" in out["error"]
+
+
+def test_doctor_reports(monkeypatch):
+    monkeypatch.setattr(reach_tool.shutil, "which", lambda name: None)
+    out = reach_tool._doctor({})
+    assert out["ok"] is False
+    assert "pip install agent-reach" in out["error"]
+
+    monkeypatch.setattr(
+        reach_tool.shutil, "which",
+        lambda name: "/usr/bin/yt-dlp" if name == "yt-dlp" else None,
+    )
+    out = reach_tool._doctor({})
+    assert out["ok"] is True
+    assert out["data"]["available"] == ["yt-dlp"]
+    assert out["data"]["upstreams"]["gh"]["installed"] is False
+
+
+def test_reach_tool_via_gateway(gateway, monkeypatch):
+    monkeypatch.setattr(
+        reach_tool, "_run_cli_json",
+        lambda argv, timeout=60: {"entries": []},
+    )
+    outcome = gateway.execute("youtube_search", {"query": "测试"})
+    assert outcome["decision"] == "ok"
+    assert outcome["result"]["ok"] is True
+
+
+def test_bundled_skill_parses():
+    from skills.skill_format import parse_skill_md
+
+    skill_path = (
+        Path(__file__).resolve().parent.parent
+        / "bundled_skills" / "agent-reach" / "SKILL.md"
+    )
+    metadata, body = parse_skill_md(
+        skill_path.read_text(encoding="utf-8"), dir_name="agent-reach"
+    )
+    assert metadata.name == "agent-reach"
+    for name in _REACH_TOOLS:
+        assert name in metadata.allowed_tools
+    assert "只读" in body
