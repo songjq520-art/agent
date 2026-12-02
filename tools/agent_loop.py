@@ -69,7 +69,7 @@ from tools.timer_tool import register_timer_tools
 from tools.search_tool import register_search_tool, set_search_service
 from tools.timing import Timer
 from tools.tool_gateway import ToolGateway
-from tools.tool_registry import tool_definitions
+from tools.tool_registry import snapshot_registry, tool_definitions
 
 # 每轮最多调 8 次工具（2026-11-13 放宽，原来 5 次不够复杂问题用）。
 MAX_TOOL_CALLS = 8
@@ -719,7 +719,11 @@ class AgentLoop:
         或工具次数用完、或同一工具同一参数失败两次。"""
         task_id = task["task_id"]
         trace_id = task.get("trace_id")
-        tools = tool_definitions()
+        # 本轮任务的注册表快照：定义从它出、执行按它查，同一代
+        # （F14）——中途 MCP 热加载换了同名工具实现，也只影响
+        # 之后开始的任务，不许把这个任务的调用拐到新实现上。
+        registry_snapshot = snapshot_registry()
+        tools = tool_definitions(registry_snapshot)
         stopped_reason = ""
         # 第 0 步地基：计时——每轮模型调用、每次工具执行各花多久都记下来，
         # 26 号“慢在哪”才有数。只量时间、不改行为；异常提前返回时已量的还在。
@@ -813,7 +817,8 @@ class AgentLoop:
                         )
                         with timer.measure("tool:parallel_readonly_ms"):
                             outcome, executed = self._execute_parallel_readonly(
-                                task, messages, run_batch, failures
+                                task, messages, run_batch, failures,
+                                registry_snapshot,
                             )
                         tool_calls_made += executed
                         if executed:
@@ -844,7 +849,8 @@ class AgentLoop:
                     )
                     with timer.measure(f"tool:{tool_name}_ms"):
                         outcome = self._execute_one(
-                            task, messages, call, failures
+                            task, messages, call, failures,
+                            registry_snapshot,
                         )
                     if outcome == "needs_approval":
                         return self._wait_approval(
@@ -869,7 +875,8 @@ class AgentLoop:
                 )
                 with timer.measure(f"tool:{tool_name}_ms"):
                     outcome = self._execute_one(
-                        task, messages, call, failures
+                        task, messages, call, failures,
+                        registry_snapshot,
                     )
                 if outcome == "needs_approval":
                     return self._wait_approval(
@@ -991,7 +998,7 @@ class AgentLoop:
                 return approval
         return None
 
-    def _run_tool_call(self, task, call, failures):
+    def _run_tool_call(self, task, call, failures, registry_snapshot=None):
         """跑一次工具调用（只算、不改共享状态）。
 
         提速 1 号：把原来 _execute_one 里“算”的部分抽出来——解析参数、
@@ -1090,7 +1097,7 @@ class AgentLoop:
                 for rec in (task.get("tool_calls") or [])
                 if rec.get("status") in ("ok", "failed", "timeout")
             }
-            if tool_call_id in executed_ids and not self.gateway.can_replay(tool_name):
+            if tool_call_id in executed_ids and not self.gateway.can_replay(tool_name, registry_snapshot):
                 return {
                     "outcome": "skipped",
                     "tool_name": tool_name,
@@ -1121,6 +1128,7 @@ class AgentLoop:
             tool_call_id=tool_call_id,
             confirmed=False,
             run_id=task.get("run_id"),
+            registry_snapshot=registry_snapshot,
         )
         if outcome["decision"] == "needs_approval":
             # 2026-11-21 网页测第二轮 #5：同一次删除只弹一张卡——
@@ -1282,7 +1290,8 @@ class AgentLoop:
                 outcome = "repeat_failed"
         return outcome
 
-    def _execute_one(self, task, messages, call, failures):
+    def _execute_one(self, task, messages, call, failures,
+                     registry_snapshot=None):
         """执行模型要调的一个工具。返回 "done"（执行了）、
         "needs_approval"（在等 BOOS 确认）、"repeat_failed"
         （同一工具同一参数失败两次，停下来）或 "skipped"
@@ -1298,10 +1307,11 @@ class AgentLoop:
         执行中（executing）更要拦，而且不问 can_replay：这条调用
         可能已经改过东西了，只是结果没存下来——不管登记成什么，
         一律不重执行。"""
-        part = self._run_tool_call(task, call, failures)
+        part = self._run_tool_call(task, call, failures, registry_snapshot)
         return self._apply_tool_result(task, messages, failures, part)
 
-    def _execute_parallel_readonly(self, task, messages, calls, failures):
+    def _execute_parallel_readonly(self, task, messages, calls, failures,
+                                   registry_snapshot=None):
         """并行跑一串连续的只读工具调用（提速 1 号）。
 
         只在调用方确认过都是只读工具（search、list_memories）时调。
@@ -1327,7 +1337,7 @@ class AgentLoop:
                 # 不能共用同一份（Context.run 不可重入）。
                 ctx = copy_context()
                 futures.append(
-                    pool.submit(ctx.run, self._run_tool_call, task, call, failures)
+                    pool.submit(ctx.run, self._run_tool_call, task, call, failures, registry_snapshot)
                 )
             parts = []
             for index, future in enumerate(futures):

@@ -38,6 +38,11 @@
 #     管理器），触发 tool 载荷时先进它把绑定绑回去——生产端
 #     web/server.py 的 start_tool_services 就用它绑本进程的
 #     记忆库。没给 factory 时行为不变（载荷自己报没绑定）。
+#
+# 补修（2026-12-02，缓议 F8）：
+#   - 多实例同开一个状态文件不再互相覆盖：_save 写前先读盘
+#     按 id 合并（本实例条目优先、盘上独有条目保留），盘上
+#     内容坏了/读不了时拒绝保存，绝不整体覆盖。
 
 import json
 import logging
@@ -140,23 +145,39 @@ class TimerService:
 
     # ---------- 状态落盘 ----------
 
-    def _load(self):
+    def _read_disk_timers(self):
+        """读状态文件，返回 (状态, 定时器列表)。状态四种：
+        "ok" 读到了合法状态；"missing" 文件还不存在（正常空）；
+        "corrupt" 文件在但内容坏了（解析不了/形状不对）；
+        "unreadable" 文件在但读出错（OSError）。
+        这里只读不处理：构造时怎么处置（隔离/当空）由 _load 定，
+        保存时怎么处置（拒绝覆盖）由 _save 定（F8）。"""
         try:
             raw = self.state_path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            return []  # 还没建过任何定时器，正常空状态
+            return "missing", []
         except OSError:
+            return "unreadable", []
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return "corrupt", []
+        timers = data.get("timers") if isinstance(data, dict) else None
+        if isinstance(timers, list):
+            return "ok", timers
+        return "corrupt", []
+
+    def _load(self):
+        status, timers = self._read_disk_timers()
+        if status == "ok":
+            return timers
+        if status == "missing":
+            return []  # 还没建过任何定时器，正常空状态
+        if status == "unreadable":
             logger.warning(
                 "定时器状态文件读不了：%s", self.state_path, exc_info=True
             )
             return []
-        try:
-            data = json.loads(raw)
-        except ValueError:
-            data = None
-        timers = data.get("timers") if isinstance(data, dict) else None
-        if isinstance(timers, list):
-            return timers
         # 文件在、但内容坏了（解析不了/形状不对）：不许静默当空——
         # 当空之后下一次 _save 会把原文件直接覆盖，原有定时器
         # 不可恢复（F5）。先把原文件改名隔离，再从空状态启动。
@@ -186,22 +207,45 @@ class TimerService:
     def _save(self):
         """写状态文件：成功返回 True，失败记日志返回 False。
         调用方（create/改状态）必须看返回值——存不上不许假装
-        成功，不然重启后任务静默丢失（F4）。"""
+        成功，不然重启后任务静默丢失（F4）。
+        多实例口径（F8）：写之前先读一遍盘，把盘上有、本实例
+        内存里没有的条目并进来（按 id 对账，本实例的条目优先），
+        再整体写回——两个实例同开一个状态文件时，后写的不会把
+        先写的冲掉。盘上内容坏了/读不了时拒绝这次保存：宁可这
+        次存不上报错，也不许拿内存整体覆盖掉盘上读不懂的内容。"""
+        status, disk_timers = self._read_disk_timers()
+        if status in ("corrupt", "unreadable"):
+            logger.warning(
+                "定时器状态文件读不回来（%s），这次保存取消，"
+                "不许覆盖盘上内容：%s", status, self.state_path,
+            )
+            return False
+        merged = list(self._timers)
+        known_ids = {
+            t.get("id") for t in merged if isinstance(t, dict)
+        }
+        for entry in disk_timers:
+            entry_id = entry.get("id") if isinstance(entry, dict) else None
+            if entry_id is None or entry_id not in known_ids:
+                merged.append(entry)
+                if entry_id is not None:
+                    known_ids.add(entry_id)
         try:
             self.state_path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
             tmp.write_text(
                 json.dumps(
-                    {"version": _STATE_VERSION, "timers": self._timers},
+                    {"version": _STATE_VERSION, "timers": merged},
                     ensure_ascii=False, indent=1,
                 ),
                 encoding="utf-8",
             )
             os.replace(tmp, self.state_path)
-            return True
         except Exception:
             logger.warning("定时器状态写不进去：重启后可能丢定时器。", exc_info=True)
             return False
+        self._timers = merged
+        return True
 
     # ---------- CRUD ----------
 

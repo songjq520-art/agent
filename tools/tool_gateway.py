@@ -268,7 +268,7 @@ class ToolGateway:
     def __init__(self, audit_log=None):
         self.audit_log = audit_log or AuditLog(_default_audit_path())
 
-    def can_replay(self, tool_name):
+    def can_replay(self, tool_name, registry_snapshot=None):
         """这工具能不能重复执行同一份参数（登记的 replay_safe）。
 
         重复执行规则：只读操作（replay_safe=True，如搜索）可以再执行一次；
@@ -276,8 +276,13 @@ class ToolGateway:
         再执行——恢复/续跑时模型又发同一条调用（同一个 tool_call_id），
         循环直接拒绝，不执行（见 tools/agent_loop.py 的 _execute_one）。
         恢复时一律喂存下来的结果，不重执行。没登记的工具一律按不能
-        重跑处理（宁可不跑，不可错跑）。"""
-        tool = get_tool(tool_name)
+        重跑处理（宁可不跑，不可错跑）。
+        registry_snapshot 传了就按快照查（与 execute 同一代，F14）。"""
+        tool = (
+            registry_snapshot.get(tool_name)
+            if registry_snapshot is not None
+            else get_tool(tool_name)
+        )
         if tool is None:
             return False
         return bool(tool.get("replay_safe", False))
@@ -285,7 +290,8 @@ class ToolGateway:
     # ---------- 执行入口 ----------
 
     def execute(self, tool_name, args, task_id=None, trace_id=None,
-                tool_call_id=None, confirmed=False, run_id=None):
+                tool_call_id=None, confirmed=False, run_id=None,
+                registry_snapshot=None):
         """执行一次工具调用，返回决定字典：
         {"decision": "ok" / "rejected" / "needs_approval",
          "result": 工具返回（ok 时才有）,
@@ -297,6 +303,12 @@ class ToolGateway:
         禁令、风险等级照样过一遍——确认不能绕过这些。
         参数 run_id：所属任务的本次运行编号，和 task_id 一起写进确认记录，
         执行校验时核对归属用；不传时确认记录里记 None。
+        参数 registry_snapshot：任务开始时取的注册表快照（见
+        tool_registry.snapshot_registry）。传了就按快照查登记——
+        模型手里的定义和这次执行是同一代，中间发生热加载
+        （注销＋同名重新登记）也不许把这个任务的调用拐到新实现
+        上（F14）；不传按当前登记表查（定时器、MCP 服务端等
+        没有“任务定义快照”的调用方走这条）。
         """
         extra = {"task_id": task_id or "", "trace_id": trace_id or ""}
 
@@ -307,7 +319,13 @@ class ToolGateway:
             extra["args"] = args
 
         # 第 1 关：登记检查——没登记的工具一律不执行。
-        tool = get_tool(tool_name)
+        # 带快照的任务按快照查（F14）：快照里没有就是这个任务的
+        # 定义里没有，哪怕现在登记表里已经有了也不许执行。
+        tool = (
+            registry_snapshot.get(tool_name)
+            if registry_snapshot is not None
+            else get_tool(tool_name)
+        )
         if tool is None:
             reason = f"未登记的工具：{tool_name}，不能执行。"
             self._audit(tool_name, "execute", False, reason, extra)

@@ -270,10 +270,21 @@ class HttpTransport:
     def request(self, method, params=None):
         with self._lock:
             self._next_id += 1
-            payload = {"jsonrpc": "2.0", "id": self._next_id, "method": method}
+            request_id = self._next_id
+            payload = {"jsonrpc": "2.0", "id": request_id, "method": method}
             if params is not None:
                 payload["params"] = params
             parsed = self._parse_response(self._post(payload))
+            if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
+                # 响应编号必须和请求对上（F13，与 stdio 传输同一
+                # 口径）：对不上的响应不是回给这条请求的——串话
+                # 或服务器畸形——弃用并报错，不许冒充本次结果。
+                response_id = parsed.get("id")
+                if response_id is None or str(response_id) != str(request_id):
+                    raise ToolError(
+                        "MCP 服务器响应编号与请求对不上（请求 "
+                        f"{request_id}，响应 {response_id!r}），已弃用这条响应。"
+                    )
             if isinstance(parsed, dict) and "error" in parsed:
                 error = parsed["error"]
                 raise ToolError(f"MCP 服务器报错：{error.get('message', error)}")

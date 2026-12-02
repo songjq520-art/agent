@@ -991,3 +991,88 @@ def test_firecrawl_public_url_still_scrapes(monkeypatch):
     out = firecrawl.scrape("https://example.com/article?x=1")
     assert out["markdown"] == "正文"
     assert seen["body"]["url"] == "https://example.com/article?x=1"
+
+
+# ---------- 补修（2026-12-02 第二批）：F8 / F13 / F14 ----------
+
+def test_timer_two_instances_do_not_overwrite(tmp_path):
+    from tools.timers import TimerService
+
+    path = tmp_path / "timers.json"
+    svc_a = TimerService(path, autostart=False)
+    svc_b = TimerService(path, autostart=False)
+    svc_a.create("甲的定时器", 1893456000, {"type": "remind", "message": "a"})
+    svc_b.create("乙的定时器", 1893456000, {"type": "remind", "message": "b"})
+    # 盘上两条都在：后写的 B 没有把先写的 A 冲掉（F8）。
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    titles = {t["title"] for t in on_disk["timers"]}
+    assert titles == {"甲的定时器", "乙的定时器"}
+    # 新起一个实例恢复，两条都读得到。
+    svc_c = TimerService(path, autostart=False)
+    assert {t["title"] for t in svc_c.list()} == {"甲的定时器", "乙的定时器"}
+    # B 保存后自己的视图也并上了 A 的那条。
+    assert {t["title"] for t in svc_b.list()} == {"甲的定时器", "乙的定时器"}
+
+
+def test_http_transport_rejects_mismatched_response_id(monkeypatch):
+    from tools.errors import ToolError
+    from tools.mcp.client import HttpTransport
+
+    transport = HttpTransport("http://127.0.0.1:1/mcp", {})
+    monkeypatch.setattr(transport, "_post", lambda payload: object())
+    # 编号对不上（请求 1、响应 999）：弃用并报错，不许冒充结果（F13）。
+    monkeypatch.setattr(
+        transport, "_parse_response",
+        lambda response: {"id": 999, "result": {"ok": True}},
+    )
+    with pytest.raises(ToolError):
+        transport.request("tools/list")
+    # 没有编号的响应同样不认。
+    monkeypatch.setattr(
+        transport, "_parse_response",
+        lambda response: {"result": {"ok": True}},
+    )
+    with pytest.raises(ToolError):
+        transport.request("tools/list")
+    # 编号对得上（字符串形式也认）：正常返回 result。
+    monkeypatch.setattr(
+        transport, "_parse_response",
+        lambda response: {"id": "3", "result": {"tools": []}},
+    )
+    assert transport.request("tools/list") == {"tools": []}
+
+
+def test_registry_snapshot_pins_tool_version(gateway):
+    from tools.tool_registry import snapshot_registry, tool_definitions
+
+    src = "test:f14"
+    name = "probe_versioned_tool"
+    try:
+        if get_tool(name) is None:
+            register_tool(
+                name=name, description="old",
+                parameters={"type": "object", "properties": {}}, output="",
+                risk_level="low", needs_confirmation=False,
+                side_effect_free=True, source=src,
+            )(lambda args: {"ok": True, "data": "old", "error": None})
+        snapshot = snapshot_registry()
+        defs = tool_definitions(snapshot)
+        assert [d["function"]["description"] for d in defs if d["function"]["name"] == name] == ["old"]
+        # 模拟热加载：注销旧的、同名登记新的实现。
+        unregister_tools(src)
+        register_tool(
+            name=name, description="new",
+            parameters={"type": "object", "properties": {}}, output="",
+            risk_level="low", needs_confirmation=False,
+            side_effect_free=True, source=src,
+        )(lambda args: {"ok": True, "data": "new", "error": None})
+        # 带快照执行：跑的还是旧实现，和模型手里的定义同一代（F14）。
+        pinned = gateway.execute(name, {}, registry_snapshot=snapshot)
+        assert pinned["decision"] == "ok" and pinned["result"]["data"] == "old"
+        # 不带快照：按当前登记表，跑新实现。
+        live = gateway.execute(name, {})
+        assert live["decision"] == "ok" and live["result"]["data"] == "new"
+        live_defs = tool_definitions()
+        assert [d["function"]["description"] for d in live_defs if d["function"]["name"] == name] == ["new"]
+    finally:
+        unregister_tools(src)

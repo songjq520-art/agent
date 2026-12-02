@@ -133,12 +133,27 @@ def unregister_tools(source):
     return removed
 
 
-def tool_definitions():
+def snapshot_registry():
+    """取一张注册表快照（名字 -> 登记条目的浅拷贝字典）。
+
+    快照里的条目就是取快照那一刻的登记对象：之后注销、同名
+    重新登记，动的都是登记表里的新条目，快照里这份不变。
+    任务开始时取一张：发给模型的定义从快照出（tool_definitions
+    传快照），执行也按快照查（网关 execute 传 registry_snapshot）
+    ——定义和执行是同一代，热加载只影响之后开始的任务（F14）。
+    条目按约定只读不改（登记/注销都换新条目，不原地改），所以
+    浅拷贝够用，不必深拷贝。"""
+    return dict(_REGISTRY)
+
+
+def tool_definitions(snapshot=None):
     """给模型看的工具定义列表（OpenAI 工具定义格式），循环发请求时用。
 
     只含 name / description / parameters 三项——模型填参数只需要这些，
     风险等级、要不要确认这些是网关的事，不用告诉模型。
-    """
+    snapshot 传了就按快照出定义（和执行同一代，见 snapshot_registry），
+    不传按当前登记表出。"""
+    tools = snapshot.values() if snapshot is not None else _REGISTRY.values()
     return [
         {
             "type": "function",
@@ -148,5 +163,5 @@ def tool_definitions():
                 "parameters": tool["parameters"],
             },
         }
-        for tool in _REGISTRY.values()
+        for tool in tools
     ]
