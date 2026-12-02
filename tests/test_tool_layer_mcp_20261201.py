@@ -900,3 +900,94 @@ def test_gateway_schema_union_type_and_items(gateway):
         assert out["decision"] == "ok" and out["result"]["ok"] is True
     finally:
         unregister_tools("mcp:probe")
+
+
+# ---------- 补修（2026-12-02，BOOS 点名先修）：F15 / F17 ----------
+
+def test_mcp_server_hides_side_effect_tools(gateway):
+    _register_all()
+    from tools.mcp.server import MCPServer
+
+    src = "test:f15"
+    try:
+        if get_tool("probe_side_effect") is None:
+            register_tool(
+                name="probe_side_effect", description="有副作用的探针",
+                parameters={"type": "object", "properties": {}}, output="",
+                risk_level="low", needs_confirmation=False,
+                side_effect_free=False, source=src,
+            )(lambda args: {"ok": True, "data": {}, "error": None})
+        if get_tool("probe_pure_read") is None:
+            register_tool(
+                name="probe_pure_read", description="纯只读探针",
+                parameters={"type": "object", "properties": {}}, output="",
+                risk_level="low", needs_confirmation=False,
+                side_effect_free=True, source=src,
+            )(lambda args: {"ok": True, "data": {"v": 1}, "error": None})
+        server = MCPServer(gateway=gateway)
+        listed = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        names = [t["name"] for t in listed["result"]["tools"]]
+        assert "probe_pure_read" in names
+        assert "probe_side_effect" not in names  # F15：有副作用不暴露
+        refused = server.handle({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "probe_side_effect", "arguments": {}},
+        })
+        assert refused["result"]["isError"] is True
+    finally:
+        unregister_tools(src)
+
+
+def test_firecrawl_rejects_credentialed_and_internal_urls(monkeypatch):
+    from tools import firecrawl
+    from tools.errors import ToolError
+
+    calls = []
+    monkeypatch.setattr(
+        firecrawl.requests, "post",
+        lambda *a, **k: calls.append((a, k)),
+    )
+    for bad in (
+        "http://user:pass@example.com/private",
+        "https://user@example.com/",
+        "http://127.0.0.1:8000/admin",
+        "http://192.168.1.1/router",
+        "http://10.0.0.5/",
+        "http://169.254.169.254/latest/meta-data",
+        "http://localhost:3000/",
+        "http://nas.local/files",
+    ):
+        with pytest.raises(ToolError):
+            firecrawl.scrape(bad)
+    assert calls == []  # 一个都没发出去
+
+
+def test_firecrawl_public_url_still_scrapes(monkeypatch):
+    from tools import firecrawl
+
+    monkeypatch.setattr(firecrawl, "_MIN_INTERVAL_SECONDS", 0)
+
+    class _Resp:
+        status_code = 200
+        text = ""
+
+        @staticmethod
+        def json():
+            return {
+                "success": True,
+                "data": {
+                    "markdown": "正文",
+                    "metadata": {"sourceURL": "https://example.com/", "title": "t"},
+                },
+            }
+
+    seen = {}
+
+    def _post(url, json=None, timeout=None):
+        seen["body"] = json
+        return _Resp()
+
+    monkeypatch.setattr(firecrawl.requests, "post", _post)
+    out = firecrawl.scrape("https://example.com/article?x=1")
+    assert out["markdown"] == "正文"
+    assert seen["body"]["url"] == "https://example.com/article?x=1"

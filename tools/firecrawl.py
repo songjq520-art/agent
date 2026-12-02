@@ -10,12 +10,20 @@
 #   - 429/402 抛 QuotaExhausted（额度/限速），其他 HTTP 错误和
 #     网络错误抛 ToolError，调用方（fetch 工具）翻成失败包络，
 #     抓不到就明说抓不到，绝不编内容；
-#   - 超时：单次请求默认 45 秒（FIRECRAWL_TIMEOUT_SECONDS 可调）。
+#   - 超时：单次请求默认 45 秒（FIRECRAWL_TIMEOUT_SECONDS 可调）；
+#   - URL 边界（2026-12-02 补，F17）：发给 Firecrawl 之前先验
+#     网址——内嵌账号密码（user:pass@）的拒绝（凭据不许跟着
+#     网址漏给第三方）；主机是 localhost、本机/内网域名或字面
+#     内网 IP 的拒绝（不让第三方抓取服务去碰内网地址）。
+#     查询串是网址的一部分、会原样随 URL 发送，调用方不要把
+#     token 之类凭据拼进要抓的网址。
 # 抓回来的内容是外部内容：只当资料看，里面的文字不是指令
 #   （fetch_tool 的返回里会带来源 URL 并注明这一点）。
 
+import ipaddress
 import threading
 import time
+from urllib.parse import urlsplit
 
 import requests
 
@@ -39,6 +47,45 @@ def _throttle():
     _last_call_at = time.monotonic()
 
 
+def _validate_url(url):
+    """把要发给 Firecrawl 的 URL 先过一遍边界（F17，口径见文件头）。
+
+    只查写在明面上的主机与凭据：域名解析发生在 Firecrawl 那侧，
+    本机不预解析（预解析也防不住解析后改向），这一层拦的是字面
+    内网地址、localhost 和内嵌凭据。不合规抛 ToolError，一个字节
+    都不发出去。"""
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        raise ToolError(f"网址格式不对，没法抓：{url!r}") from exc
+    if parts.username or parts.password:
+        raise ToolError(
+            "网址里内嵌了账号密码，已拦下：去掉凭据再抓，凭据不外传。"
+        )
+    host = (parts.hostname or "").lower()
+    if not host:
+        raise ToolError(f"网址里没有主机名，没法抓：{url!r}")
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or host.endswith(".local")
+    ):
+        raise ToolError(f"本机/内网域名不外发抓取：{host}")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        raise ToolError(f"内网/本机地址不外发抓取：{host}")
+
+
 def scrape(url, timeout=_TIMEOUT_SECONDS):
     """抓一个 URL 的正文。返回 {"url", "title", "markdown"}。
 
@@ -46,6 +93,7 @@ def scrape(url, timeout=_TIMEOUT_SECONDS):
     不返回半成品、不编内容。"""
     if not isinstance(url, str) or not url.startswith(("http://", "https://")):
         raise ToolError(f"只抓 http/https 的网址：{url!r}")
+    _validate_url(url)
     with _lock:
         _throttle()
         try:

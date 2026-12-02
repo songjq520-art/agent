@@ -3,16 +3,18 @@
 #   已登记的工具。实现 initialize / ping / tools/list /
 #   tools/call，传输先做 stdio（逐行 JSON-RPC）。
 #   启动：python -m tools.mcp.server
-# 暴露口径（第一版，从严）：
-#   - 只暴露 low 风险、不需确认的工具（只读类）——确认类工具
-#     在 MCP 场景里没有 BOOS 点确认卡的通道，硬暴露等于绕过
-#     确认，所以不列、调也拒；
+# 暴露口径（第一版，从严；2026-12-02 补 F15 第三道门）：
+#   - 只暴露 low 风险、不需确认、无副作用（纯只读）的工具——
+#     确认类工具在 MCP 场景里没有 BOOS 点确认卡的通道，硬暴露
+#     等于绕过确认，所以不列、调也拒；有副作用的工具哪怕 low、
+#     不确认也不暴露（F15：「只暴露只读」要有代码层保证，不能
+#     只靠当前内置工具恰好都只读）；
 #   - 外部 MCP 工具（source 以 "mcp:" 开头的）不再往外转暴露，
 #     防套娃和来源混乱；
 #   - tools/call 一律转 ToolGateway.execute()：参数校验、禁令、
 #     审计与内部调用完全一致，确认/拒绝决定翻成 MCP 的 isError。
 # 环境变量 SHIER_MCP_SERVER_TOOLS 可逗号分隔额外指定要暴露的
-#   工具名（仍须满足 low + 不确认，指定了不合规的也不暴露）。
+#   工具名（仍须满足 low + 不确认 + 无副作用，指定了不合规的也不暴露）。
 
 import json
 import logging
@@ -40,6 +42,8 @@ def exposed_tools():
         if str(tool.get("source", "builtin")).startswith("mcp:"):
             continue
         if tool["risk_level"] != "low" or tool["needs_confirmation"]:
+            continue
+        if not tool.get("side_effect_free"):
             continue
         if extra and tool["name"] not in extra:
             continue
@@ -113,7 +117,7 @@ class MCPServer:
             return {
                 "content": [{
                     "type": "text",
-                    "text": f"工具 {name} 不对外暴露（只暴露 low 风险、不需确认的工具）。",
+                    "text": f"工具 {name} 不对外暴露（只暴露 low 风险、不需确认、无副作用的工具）。",
                 }],
                 "isError": True,
             }
