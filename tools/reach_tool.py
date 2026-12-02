@@ -31,8 +31,10 @@
 #   然后 reach_doctor 应能看到 yt-dlp / gh / bili 都在。
 
 import json
+import re
 import shutil
 import subprocess
+from urllib.parse import urlparse
 
 import requests
 
@@ -125,6 +127,9 @@ def _youtube_search(args):
     query = (args.get("query") or "").strip()
     if not query:
         return {"ok": False, "data": None, "error": "搜索词是空的。"}
+    if query.startswith("-"):
+        return {"ok": False, "data": None,
+                "error": "搜索词不能以 - 开头（会被上游当成命令选项）。"}
     limit = args.get("limit") or 5
     try:
         payload = _run_cli_json(
@@ -190,10 +195,32 @@ def _fetch_transcript(payload):
     return transcript, ""
 
 
+_YOUTUBE_HOSTS = ("youtube.com", "youtu.be")
+
+
+def _is_youtube_url(url):
+    """只认 youtube.com / youtu.be（含子域名）的 http(s) 链接：
+    别的链接不许喂给 yt-dlp（防选项注入和任意站点抓取）。"""
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in _YOUTUBE_HOSTS
+    )
+
+
 def _youtube_video(args):
     url = (args.get("url") or "").strip()
     if not url:
         return {"ok": False, "data": None, "error": "视频链接是空的。"}
+    if not _is_youtube_url(url):
+        return {"ok": False, "data": None,
+                "error": "只接受 YouTube 链接（youtube.com 或 youtu.be），这个链接不是。"}
     try:
         payload = _run_cli_json(
             ["yt-dlp", "-J", "--no-warnings", "--no-playlist", url],
@@ -249,10 +276,16 @@ def _github_search(args):
     return {"ok": True, "data": {"results": results, "note": _EXTERNAL_NOTE}, "error": None}
 
 
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
 def _github_repo(args):
     repo = (args.get("repo") or "").strip()
     if not repo:
         return {"ok": False, "data": None, "error": "仓库名是空的（要 owner/repo 形式）。"}
+    if repo.startswith("-") or not _REPO_RE.match(repo):
+        return {"ok": False, "data": None,
+                "error": "仓库名格式不对，要 owner/repo 形式（如 HKUDS/nanobot）。"}
     try:
         payload = _run_cli_json(
             ["gh", "repo", "view", repo,
@@ -282,16 +315,32 @@ def _github_repo(args):
 def _bilibili_items(text):
     """bili-cli 输出解析（防御式）：整体是 JSON 就按常见字段
     结构化，不是 JSON 就把原文截断回给模型——格式以笔记本
-    实测为准，实测后在这里收紧，不许在这里猜字段编数据。"""
+    实测为准，实测后在这里收紧，不许在这里猜字段编数据。
+
+    认不出的形状一律回原文，绝不误报空结果：
+    - 标量 JSON（null/数字/字符串/布尔）不是条目，回原文；
+    - dict 里 data/items/results 都不是列表（平台错误对象、
+      data.result 这类嵌套形状）——拿不到条目，回原文；
+    - 只有明确的空列表（顶层 [] 或字段是 []）才算「结果为空」。"""
     try:
         payload = json.loads(text)
     except ValueError:
         return {"raw_text": text.strip()[:4000]}
-    items = payload if isinstance(payload, list) else (
-        payload.get("data") or payload.get("items") or payload.get("results") or []
-    )
+    if isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, dict):
+        items = None
+        for key in ("data", "items", "results"):
+            candidate = payload.get(key)
+            if isinstance(candidate, list):
+                items = candidate
+                break
+        if items is None:
+            return {"raw_text": text.strip()[:4000]}
+    else:
+        return {"raw_text": text.strip()[:4000]}
     results = []
-    for item in items if isinstance(items, list) else []:
+    for item in items:
         if not isinstance(item, dict):
             continue
         results.append({
@@ -304,15 +353,27 @@ def _bilibili_items(text):
     return {"results": results}
 
 
+def _bilibili_data(text):
+    """解析 bili-cli 输出成工具 data：解析路上出任何岔子都回
+    原文截断，绝不让异常穿出工具函数、绝不误报空结果。"""
+    try:
+        return _bilibili_items(text)
+    except Exception:
+        return {"raw_text": text.strip()[:4000]}
+
+
 def _bilibili_search(args):
     query = (args.get("query") or "").strip()
     if not query:
         return {"ok": False, "data": None, "error": "搜索词是空的。"}
+    if query.startswith("-"):
+        return {"ok": False, "data": None,
+                "error": "搜索词不能以 - 开头（会被上游当成命令选项）。"}
     try:
         text = _run_cli(["bili", "search", query], timeout=60)
     except ToolError as exc:
         return _fail(exc)
-    data = _bilibili_items(text)
+    data = _bilibili_data(text)
     data["note"] = _EXTERNAL_NOTE
     return {"ok": True, "data": data, "error": None}
 
@@ -323,7 +384,7 @@ def _bilibili_hot(args):
         text = _run_cli(["bili", "hot", "--limit", str(limit)], timeout=60)
     except ToolError as exc:
         return _fail(exc)
-    data = _bilibili_items(text)
+    data = _bilibili_data(text)
     data["note"] = _EXTERNAL_NOTE
     return {"ok": True, "data": data, "error": None}
 

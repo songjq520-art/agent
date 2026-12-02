@@ -135,6 +135,103 @@ def test_bilibili_json_and_raw_fallback(monkeypatch):
     assert "热门视频甲" in hot["data"]["raw_text"]
 
 
+def test_bilibili_scalar_json_falls_back_to_raw(monkeypatch):
+    # 标量 JSON 不是条目列表：不许崩，回原文（修复前 .get() 抛
+    # AttributeError 且穿出工具函数）。
+    for text in ("null", "42", '"字符串"', "true"):
+        monkeypatch.setattr(
+            reach_tool, "_run_cli", lambda argv, timeout=60, t=text: t,
+        )
+        out = reach_tool._bilibili_search({"query": "Muse"})
+        assert out["ok"] is True, text
+        assert out["data"]["raw_text"] == text.strip(), text
+        assert "results" not in out["data"], text
+
+
+def test_bilibili_unrecognized_shape_not_reported_empty(monkeypatch):
+    # 平台错误对象、data.result 嵌套这类认不出的形状：回原文，
+    # 不许误报成「搜过、没结果」（修复前返回 {"results": []}）。
+    for payload in (
+        {"code": -404, "message": "啥都木有"},
+        {"data": {"result": [{"title": "嵌套条目"}]}},
+        {"data": {"list": []}},
+    ):
+        monkeypatch.setattr(
+            reach_tool, "_run_cli",
+            lambda argv, timeout=60, p=payload: json.dumps(p, ensure_ascii=False),
+        )
+        out = reach_tool._bilibili_hot({"limit": 5})
+        assert out["ok"] is True, payload
+        assert "raw_text" in out["data"], payload
+        assert "results" not in out["data"], payload
+
+
+def test_bilibili_explicit_empty_list_is_empty(monkeypatch):
+    # 只有明确的空列表才算结果为空。
+    for text in ("[]", '{"data": []}', '{"results": []}'):
+        monkeypatch.setattr(
+            reach_tool, "_run_cli", lambda argv, timeout=60, t=text: t,
+        )
+        out = reach_tool._bilibili_search({"query": "Muse"})
+        assert out["ok"] is True, text
+        assert out["data"]["results"] == [], text
+
+
+def test_github_repo_rejects_bad_format(monkeypatch):
+    def _boom(argv, timeout=60):
+        raise AssertionError("格式不对就不许调 gh")
+
+    monkeypatch.setattr(reach_tool, "_run_cli_json", _boom)
+    for repo in ("--help", "--hostname", "-h/x", "noslash", "a/b/c", "a b/c"):
+        out = reach_tool._github_repo({"repo": repo})
+        assert out["ok"] is False, repo
+        assert "owner/repo" in out["error"], repo
+
+
+def test_youtube_video_rejects_non_youtube_url(monkeypatch):
+    def _boom(argv, timeout=60):
+        raise AssertionError("不是 YouTube 链接就不许调 yt-dlp")
+
+    monkeypatch.setattr(reach_tool, "_run_cli_json", _boom)
+    for url in (
+        "https://example.com/watch?v=x",
+        "https://youtube.com.evil.com/watch?v=x",
+        "https://notyoutube.com/watch?v=x",
+        "ftp://youtu.be/x",
+        "--help",
+        "随便一句话",
+    ):
+        out = reach_tool._youtube_video({"url": url})
+        assert out["ok"] is False, url
+        assert "YouTube" in out["error"], url
+
+
+def test_youtube_video_accepts_youtube_hosts(monkeypatch):
+    payload = {"title": "标题", "description": "", "subtitles": {},
+               "automatic_captions": {}}
+    monkeypatch.setattr(reach_tool, "_run_cli_json", lambda argv, timeout=60: payload)
+    for url in (
+        "https://www.youtube.com/watch?v=abc",
+        "https://youtube.com/watch?v=abc",
+        "https://music.youtube.com/watch?v=abc",
+        "https://youtu.be/abc",
+    ):
+        out = reach_tool._youtube_video({"url": url})
+        assert out["ok"] is True, url
+
+
+def test_search_query_leading_dash_rejected(monkeypatch):
+    def _boom(argv, timeout=60):
+        raise AssertionError("以 - 开头的搜索词不许调上游")
+
+    monkeypatch.setattr(reach_tool, "_run_cli", _boom)
+    monkeypatch.setattr(reach_tool, "_run_cli_json", _boom)
+    out = reach_tool._bilibili_search({"query": "-热门"})
+    assert out["ok"] is False
+    out = reach_tool._youtube_search({"query": "--help"})
+    assert out["ok"] is False
+
+
 def test_missing_upstream_is_honest(monkeypatch):
     monkeypatch.setattr(reach_tool.shutil, "which", lambda name: None)
     out = reach_tool._youtube_search({"query": "x"})
