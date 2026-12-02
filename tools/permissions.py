@@ -81,6 +81,22 @@ def _encode_backup_name(rel_path):
     )
 
 
+# 回收站文件名：<原名>_<时间戳>，时间戳同 _timestamp() 的格式
+# （%Y%m%dT%H%M%S%f）。删 .env 时 files.py 把它改名搬进 .trash/，
+# 名字变成 .env_<时间戳>——按原名判断时必须先把时间戳剥掉，
+# 不然 .env 只写不读的规矩被改名绕过（letter36 评审 F1）。
+_TRASH_NAME_RE = re.compile(r"^(.*)_(\d{8}T\d{12})$")
+
+
+def _original_from_trash_name(filename):
+    """把 .trash/ 里的文件名还原成它删除前的原名。
+    还原不出来（不是我们生成的回收站名）返回 None。"""
+    match = _TRASH_NAME_RE.match(filename)
+    if not match:
+        return None
+    return match.group(1)
+
+
 def _original_from_backup_name(filename):
     """把 .backups/ 里的备份文件名还原成它备份的原路径（工作区里的相对路径）。
     还原不出来（不是我们生成的备份名）返回 None。"""
@@ -128,7 +144,9 @@ def classify_path(workspace_root, rel_path, action):
     密钥/.env 的判断看解析后的真实路径（工作区里的相对部分），
     不只看用户输入的名字——不然工作区里放一个指到 .env 的符号链接，
     读链接名就把 .env 读出来了。备份文件（.backups/ 下的 .bak）
-    按它备份的原文件来判断，免得 .env 的备份成了漏密钥的口子。
+    按它备份的原文件来判断，免得 .env 的备份成了漏密钥的口子；
+    回收站文件（.trash/ 下改名成 <原名>_<时间戳> 的）同理按原名
+    判断，免得 .env 删进回收站改个名就能读回。
     """
     try:
         resolved = resolve_in_workspace(workspace_root, rel_path)
@@ -144,6 +162,14 @@ def classify_path(workspace_root, rel_path, action):
         original = _original_from_backup_name(relative.parts[1])
         if original is not None:
             check_rel = Path(original)
+    if relative.parts and relative.parts[0].lower() == ".trash" and len(relative.parts) >= 2:
+        # 回收站里的文件按它删除前的原名判断：.env 删进去时被改名
+        # 成 .env_<时间戳>，不还原就认不出是 .env，读回收站副本等于
+        # 把“只写不读”击穿（F1）。目录整体进回收站的，它下面的
+        # 文件也按原目录名还原后判断。
+        original = _original_from_trash_name(relative.parts[1])
+        if original is not None:
+            check_rel = Path(original, *relative.parts[2:])
     if _is_secret_blocked(check_rel):
         return False, f"密钥文件，禁止{action}：{rel_path}"
     if _is_env_file(check_rel) and action == "read":

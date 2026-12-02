@@ -15,12 +15,15 @@
 #   工具名（仍须满足 low + 不确认，指定了不合规的也不暴露）。
 
 import json
+import logging
 import os
 import sys
 
 from tools.mcp.bridge import map_internal_result
 from tools.mcp.client import PROTOCOL_VERSION
 from tools.tool_registry import list_tools
+
+logger = logging.getLogger(__name__)
 
 _SERVER_INFO = {"name": "twelve-tools", "version": "0.1.0"}
 
@@ -64,6 +67,12 @@ class MCPServer:
         method = message.get("method")
         request_id = message.get("id")
         params = message.get("params") or {}
+        if not isinstance(params, dict):
+            # 畸形消息（params 给了 list 等）：回协议错误，不许让它
+            # 在 _call_tool 里抛 AttributeError 中断整个服务（F16）。
+            if request_id is None:
+                return None
+            return self._error(request_id, -32602, "params 必须是对象（字典）。")
         if method == "initialize":
             return self._result(request_id, {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -91,6 +100,14 @@ class MCPServer:
     def _call_tool(self, params):
         name = params.get("name") or ""
         arguments = params.get("arguments") or {}
+        if not isinstance(arguments, dict):
+            return {
+                "content": [{
+                    "type": "text",
+                    "text": "arguments 必须是对象（字典）。",
+                }],
+                "isError": True,
+            }
         exposed = {tool["name"] for tool in exposed_tools()}
         if name not in exposed:
             return {
@@ -144,7 +161,16 @@ class MCPServer:
                 message = json.loads(line)
             except ValueError:
                 continue
-            response = self.handle(message)
+            try:
+                response = self.handle(message)
+            except Exception:  # noqa: BLE001 - 一条消息崩了不许中断整个循环（F16）
+                logger.warning("MCP server 处理消息出错，跳过这条。", exc_info=True)
+                request_id = (
+                    message.get("id") if isinstance(message, dict) else None
+                )
+                if request_id is None:
+                    continue
+                response = self._error(request_id, -32603, "处理这条消息时出错。")
             if response is not None:
                 stdout.write(json.dumps(response, ensure_ascii=False) + "\n")
                 stdout.flush()

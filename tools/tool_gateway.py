@@ -53,14 +53,24 @@ _SCHEMA_TYPES = {
     "boolean": bool,
     "array": list,
     "object": dict,
+    "null": type(None),
 }
+
+
+def _matches_type(value, name):
+    """值是否命中某个 JSON Schema 类型名。integer/number 先排除
+    bool（True 是 int 的子类，不能蒙混成整数/数字）。"""
+    if name in ("integer", "number") and isinstance(value, bool):
+        return False
+    return isinstance(value, _SCHEMA_TYPES[name])
 
 
 def _check_value(value, schema, where):
     """按一份 JSON Schema 校验一个值。返回错误原因字符串，通过返回 ""。
 
-    只校验第一版用得到的约束：type、enum、minimum / maximum、
-    minLength / maxLength、minItems / maxItems、required（对象内）、
+    只校验第一版用得到的约束：type（单个或联合类型列表）、enum、
+    minimum / maximum、minLength / maxLength、minItems / maxItems、
+    items（数组元素子 schema）、required（对象内）、
     properties（对象内，未知字段直接报错，模型不能自造参数）。
     注意：JSON 里的 true/false 在 Python 里是 bool 的实例，
     而 bool 又是 int 的子类——校验 integer 和 number 时都要先把
@@ -68,24 +78,51 @@ def _check_value(value, schema, where):
     """
     expected = schema.get("type")
     if expected:
-        python_type = _SCHEMA_TYPES.get(expected)
-        if python_type is None:
+        # type 可以是单个字符串，也可以是联合类型列表（JSON Schema
+        # 正式写法，如 ["string", "null"]，外部 MCP 工具常带）。
+        # 旧代码拿 list 直接查 _SCHEMA_TYPES 抛 TypeError 崩网关
+        # （letter36 评审未编号项），这里统一成名单处理。
+        if isinstance(expected, list):
+            names = expected
+        elif isinstance(expected, str):
+            names = [expected]
+        else:
             return f"{where} 的类型 {expected!r} 不支持校验"
-        if expected == "integer" and isinstance(value, bool):
-            return f"{where} 应为整数，不能是 true/false"
-        if expected == "number" and isinstance(value, bool):
-            return f"{where} 应为数字，不能是 true/false"
-        if not isinstance(value, python_type):
-            return f"{where} 应为 {expected}，实际是 {type(value).__name__}"
-        if (
-            expected in ("integer", "number")
-            and isinstance(value, float)
-            and not math.isfinite(value)
+        if not names or any(
+            not isinstance(n, str) or n not in _SCHEMA_TYPES for n in names
         ):
-            # NaN / Infinity / -Infinity 都是 float，会通过上面的类型检查；
-            # NaN 和任何数比大小都是 False，minimum / maximum 也拦不住它，
-            # 必须在这里直接拒掉（GPT 第一轮审查 P2）。
-            return f"{where} 应为有限数字，不能是 NaN 或 Infinity"
+            return f"{where} 的类型 {expected!r} 不支持校验"
+        if len(names) == 1:
+            name = names[0]
+            python_type = _SCHEMA_TYPES[name]
+            if name == "integer" and isinstance(value, bool):
+                return f"{where} 应为整数，不能是 true/false"
+            if name == "number" and isinstance(value, bool):
+                return f"{where} 应为数字，不能是 true/false"
+            if not isinstance(value, python_type):
+                return f"{where} 应为 {name}，实际是 {type(value).__name__}"
+            if (
+                name in ("integer", "number")
+                and isinstance(value, float)
+                and not math.isfinite(value)
+            ):
+                # NaN / Infinity / -Infinity 都是 float，会通过上面的类型检查；
+                # NaN 和任何数比大小都是 False，minimum / maximum 也拦不住它，
+                # 必须在这里直接拒掉（GPT 第一轮审查 P2）。
+                return f"{where} 应为有限数字，不能是 NaN 或 Infinity"
+        else:
+            matched = [n for n in names if _matches_type(value, n)]
+            if not matched:
+                return (
+                    f"{where} 应为 {' 或 '.join(names)}，"
+                    f"实际是 {type(value).__name__}"
+                )
+            if (
+                any(n in ("integer", "number") for n in matched)
+                and isinstance(value, float)
+                and not math.isfinite(value)
+            ):
+                return f"{where} 应为有限数字，不能是 NaN 或 Infinity"
     if "enum" in schema and value not in schema["enum"]:
         return f"{where} 只认 {schema['enum']} 里的值，不是 {value!r}"
     if isinstance(value, (int, float)) and not isinstance(value, bool):
@@ -103,6 +140,14 @@ def _check_value(value, schema, where):
             return f"{where} 至少要有 {schema['minItems']} 项"
         if "maxItems" in schema and len(value) > schema["maxItems"]:
             return f"{where} 最多只能有 {schema['maxItems']} 项"
+        # items 子 schema：逐个元素递归校验（旧代码完全不看 items，
+        # 元素类型不对也放行——letter36 评审未编号项）。
+        items_schema = schema.get("items")
+        if isinstance(items_schema, dict):
+            for index, item in enumerate(value):
+                error = _check_value(item, items_schema, f"{where}[{index}]")
+                if error:
+                    return error
     if isinstance(value, dict):
         properties = schema.get("properties") or {}
         # additionalProperties: true 是 JSON Schema 的正式写法，表示

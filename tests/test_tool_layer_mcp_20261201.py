@@ -9,6 +9,7 @@
 import importlib.util
 import json
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -507,3 +508,395 @@ def test_search_chain_order_is_anysearch_tavily_parallel():
     assert _CHAINS["structured"] == ["anysearch", "tavily", "parallel"]
     # 主力 AnySearch 的交叉验证搭档是 Tavily（验证位）。
     assert _CROSS_CHECK_PARTNER["anysearch"] == "tavily"
+
+
+# ---------- letter36 贵妃评审必须项修复（2026-12-01） ----------
+# 每条按贵妃探针（P 编号）场景构造：旧代码先败、新代码过。
+
+def test_trash_env_copy_not_readable(gateway, workspace_env):
+    # F1（P21）：.env 删进回收站后改了名（.env_<时间戳>），旧代码按
+    # 名字精确匹配认不出是 .env，read_file 能把原文读回，击穿只写不读。
+    out = gateway.execute(
+        "write_file", {"path": ".env", "content": "FAKE_KEY=not_a_real_key"},
+        confirmed=True,
+    )
+    assert out["result"]["ok"] is True
+    out = gateway.execute("delete_file", {"path": ".env"}, confirmed=True)
+    assert out["result"]["ok"] is True
+    trash = list((workspace_env / ".trash").glob(".env_*"))
+    assert len(trash) == 1
+    rel = f".trash/{trash[0].name}"
+    out = gateway.execute("read_file", {"path": rel})
+    assert out["result"]["ok"] is False  # 回收站里的 .env 副本照样不许读
+    # 普通文件进回收站后仍可读（别误伤找回功能）。
+    out = gateway.execute("delete_file", {"path": "hello.txt"}, confirmed=True)
+    assert out["result"]["ok"] is True
+    trash = list((workspace_env / ".trash").glob("hello.txt_*"))
+    out = gateway.execute("read_file", {"path": f".trash/{trash[0].name}"})
+    assert out["result"]["ok"] is True
+
+
+class _CountingGateway:
+    """假网关：记录 execute 调用次数，可选挂钩（在执行中干点别的）。"""
+
+    def __init__(self, sleep=0.0, on_execute=None):
+        self.calls = []
+        self._sleep = sleep
+        self._on_execute = on_execute
+
+    def execute(self, tool_name, args, task_id=None):
+        self.calls.append(tool_name)
+        if self._on_execute is not None:
+            self._on_execute(len(self.calls))
+        if self._sleep:
+            time.sleep(self._sleep)
+        return {"decision": "ok",
+                "result": {"ok": True, "data": 3, "error": None}}
+
+
+def _make_tool_timer(service, title="算一算"):
+    return service.create(
+        title=title, run_at=time.time() - 1,
+        payload={"type": "tool", "tool_name": "calculate",
+                 "args": {"expression": "1+2"}},
+    )
+
+
+def test_timer_concurrent_run_due_fires_once(tmp_path):
+    # F2（P03）：两个 tick 同时发现同一条到期定时器，旧代码各执行一次。
+    _register_all()
+    from tools.timers import TimerService
+
+    stub = _CountingGateway(sleep=0.5)
+    service = TimerService(tmp_path / "t.json", gateway=stub, autostart=False)
+    _make_tool_timer(service)
+    results = {}
+
+    def _tick(key):
+        results[key] = service.run_due()
+
+    first = threading.Thread(target=_tick, args=("a",))
+    second = threading.Thread(target=_tick, args=("b",))
+    first.start()
+    time.sleep(0.1)  # 让第一个 tick 先进入执行（占住 0.5 秒）
+    second.start()
+    first.join()
+    second.join()
+    assert len(stub.calls) == 1  # 同一条只许触发一次
+
+
+def test_timer_cancel_queued_during_fire_skips(tmp_path):
+    # F3（P04）：第一条触发执行期间把第二条取消，旧代码第二条照样执行。
+    _register_all()
+    from tools.timers import TimerService
+
+    holder = {}
+
+    def _cancel_second(call_no):
+        if call_no == 1:
+            holder["service"].cancel(holder["second_id"])
+
+    stub = _CountingGateway(on_execute=_cancel_second)
+    service = TimerService(tmp_path / "t.json", gateway=stub, autostart=False)
+    holder["service"] = service
+    _make_tool_timer(service, title="第一条")
+    second = _make_tool_timer(service, title="第二条")
+    holder["second_id"] = second["id"]
+    fired = service.run_due()
+    assert len(stub.calls) == 1  # 第二条被取消后不许再执行
+    by_id = {t["id"]: t for t in service.list()}
+    assert by_id[second["id"]]["status"] == "cancelled"  # 不是 done
+    skipped = [f for f in fired if f["timer_id"] == second["id"]]
+    assert skipped and skipped[0].get("kind") == "skipped"
+
+
+def test_timer_create_save_failure_raises(tmp_path, monkeypatch):
+    # F4（P06）：落盘失败时旧代码 create() 仍返回 active，重启静默丢任务。
+    from tools import timers as timers_mod
+    from tools.timers import TimerService
+
+    service = TimerService(tmp_path / "t.json", autostart=False)
+
+    def _boom(src, dst):
+        raise OSError("磁盘满了（探针注入）")
+
+    monkeypatch.setattr(timers_mod.os, "replace", _boom)
+    with pytest.raises(ValueError):
+        service.create(title="存不下去", run_at=time.time() + 60,
+                       payload={"type": "remind", "message": "x"})
+    assert service.list() == []  # 没落盘的不能留在内存里假装建好了
+
+
+def test_timer_corrupt_state_quarantined(tmp_path):
+    # F5（P05）：坏状态文件旧代码静默当空，下一次保存直接覆盖、不可恢复。
+    from tools.timers import TimerService
+
+    state = tmp_path / "t.json"
+    state.write_text("{broken", encoding="utf-8")
+    service = TimerService(state, autostart=False)
+    assert service.list() == []
+    assert not state.exists()  # 原文件被隔离，不再是状态文件本身
+    quarantined = list(tmp_path.glob("t.json.corrupt-*"))
+    assert len(quarantined) == 1
+    assert quarantined[0].read_text(encoding="utf-8") == "{broken"  # 原内容还在
+    # 隔离后服务照常可用：新建能落盘、能恢复。
+    service.create(title="新的", run_at=time.time() + 60,
+                   payload={"type": "remind", "message": "y"})
+    again = TimerService(state, autostart=False)
+    assert len(again.list()) == 1
+
+
+def test_timer_bad_record_does_not_block_others(tmp_path):
+    # F6（P07）：一条缺 status 的坏记录旧代码抛 KeyError，全部到期任务不跑。
+    from tools.timers import TimerService
+
+    state = tmp_path / "t.json"
+    good = {
+        "id": "good1", "title": "正常提醒", "run_at": time.time() - 5,
+        "run_at_iso": "2000-01-01T00:00:00+00:00", "repeat_seconds": None,
+        "payload": {"type": "remind", "message": "喝水"},
+        "status": "active", "created_at": "2000-01-01T00:00:00+00:00",
+        "last_run_at": None, "last_result": None, "history": [],
+    }
+    state.write_text(json.dumps({"version": 1, "timers": [{}, good]}),
+                     encoding="utf-8")
+    service = TimerService(state, autostart=False)
+    fired = service.run_due()  # 不许抛异常
+    assert [f["timer_id"] for f in fired] == ["good1"]
+    assert fired[0]["ok"] is True
+
+
+def test_timer_tool_payload_uses_context_factory(gateway, tmp_path):
+    # F7（P08）：tool 载荷在触发线程（空上下文）读不到 ContextVar 绑的
+    # 记忆库，search_memories 恒报“记忆库没启用”。宿主给服务一个
+    # context_factory（进触发时绑回绑定），载荷就能正常跑。
+    _register_all()
+    from tools.memory_tool import bound_memory_store
+    from tools.timers import TimerService
+
+    store = _FakeStore()
+    service = TimerService(
+        tmp_path / "t.json", gateway=gateway, autostart=False,
+        context_factory=lambda: bound_memory_store(store),
+    )
+    service.create(
+        title="查记忆", run_at=time.time() - 1,
+        payload={"type": "tool", "tool_name": "search_memories",
+                 "args": {"query": "定投"}},
+    )
+    holder = {}
+
+    def _tick():  # 模拟守护线程：新线程、空上下文
+        holder["fired"] = service.run_due()
+
+    thread = threading.Thread(target=_tick)
+    thread.start()
+    thread.join()
+    fired = holder["fired"]
+    assert len(fired) == 1 and fired[0]["ok"] is True
+    assert fired[0]["data_summary"]["count"] == 1
+
+
+def test_stdio_transport_timeout(tmp_path):
+    # F9（P01）：stdio 超时旧代码是死参数——服务器不回话，请求线程
+    # 一直堵到服务器退出为止。新代码必须在 timeout 附近就抛错。
+    from tools.errors import ToolError
+    from tools.mcp.client import StdioTransport
+
+    sleeper = tmp_path / "sleeper.py"
+    sleeper.write_text(
+        "import sys, time\nsys.stdin.readline()\ntime.sleep(6)\n",
+        encoding="utf-8",
+    )
+    transport = StdioTransport(sys.executable, [str(sleeper)], {}, timeout=0.5)
+    started = time.monotonic()
+    try:
+        with pytest.raises(ToolError):
+            transport.request("initialize", {})
+    finally:
+        transport.close()
+    assert time.monotonic() - started < 3  # 0.5 秒超时，不许堵满 6 秒
+
+
+def test_stdio_transport_env_is_minimal(monkeypatch):
+    # F10（P02）：旧代码子进程继承宿主全部环境变量，外部 MCP 服务器
+    # 能读到宿主的全部 API Key。新代码只给最小环境＋显式 env/env_from。
+    from tools.mcp import client
+
+    monkeypatch.setenv("SHIER_TEST_SENTINEL_KEY", "should-not-leak")
+    captured = {}
+
+    class _FakeProc:
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return None
+
+    def _fake_popen(argv, **kwargs):
+        captured["env"] = kwargs.get("env") or {}
+        return _FakeProc()
+
+    monkeypatch.setattr(client.subprocess, "Popen", _fake_popen)
+    client.StdioTransport("python", ["-m", "x"], {})
+    assert "SHIER_TEST_SENTINEL_KEY" not in captured["env"]  # 宿主密钥不外泄
+    client.StdioTransport("python", ["-m", "x"], {"MY_FLAG": "1"})
+    assert captured["env"]["MY_FLAG"] == "1"  # 显式 env 照常给
+    # env_from 是显式点名取，才给。
+    server = {
+        "name": "probe", "transport": "stdio", "command": "python",
+        "args": ["-m", "x"], "env": {}, "env_from": ["SHIER_TEST_SENTINEL_KEY"],
+        "timeout": 5,
+    }
+    client.MCPClient(server)
+    assert captured["env"]["SHIER_TEST_SENTINEL_KEY"] == "should-not-leak"
+
+
+def test_mcp_bridge_bad_tool_registration_isolated(tmp_path):
+    # F11（P09）：一台服务器返回重名工具，旧代码 register_tool 的
+    # ValueError 从 load() 冒出，后续服务器全跳过、已登记的残留。
+    _register_all()
+    from tools.mcp.bridge import MCPManager
+
+    dup_server = tmp_path / "dup_server.py"
+    dup_server.write_text(_FAKE_SERVER.replace(
+        '"name": "echo",', '"name": "same",'
+    ).replace(
+        'result = {"tools": [{',
+        'result = {"tools": [{"name": "same", "description": "重名一",'
+        ' "inputSchema": {"type": "object", "properties": {}}}, {',
+    ), encoding="utf-8")
+    good_py = tmp_path / "good_server.py"
+    good_py.write_text(_FAKE_SERVER, encoding="utf-8")
+    config = {"servers": [
+        {"name": "badtools", "enabled": True, "transport": "stdio",
+         "command": sys.executable, "args": [str(dup_server)], "timeout": 30},
+        {"name": "fake", "enabled": True, "transport": "stdio",
+         "command": sys.executable, "args": [str(good_py)], "timeout": 30},
+    ]}
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    manager = MCPManager(config_path=config_path)
+    try:
+        status = manager.load()  # 不许抛
+        assert status["fake"]["state"] == "ok"  # 后面的好服务器照常加载
+        assert get_tool("mcp__fake__echo") is not None
+        assert "badtools" in status  # 坏台有状态记录，不许静默消失
+        assert get_tool("mcp__badtools__same") is not None  # 登记成的那个留着
+    finally:
+        manager.shutdown()
+
+
+def test_mcp_bridge_handshake_failure_closes_client(tmp_path, monkeypatch):
+    # F12（P10）：握手失败时旧代码不关 client，stdio 子进程泄漏。
+    from tools.errors import ToolError
+    from tools.mcp import bridge
+
+    class _FakeClient:
+        closed = False
+
+        def __init__(self, server):
+            pass
+
+        def list_tools(self):
+            raise ToolError("握手失败（探针）")
+
+        def close(self):
+            type(self).closed = True
+
+    monkeypatch.setattr(bridge, "MCPClient", _FakeClient)
+    config = {"servers": [{
+        "name": "bad", "enabled": True, "transport": "stdio",
+        "command": "python", "args": ["-m", "x"], "timeout": 5,
+    }]}
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    manager = bridge.MCPManager(config_path=config_path)
+    status = manager.load()
+    assert status["bad"]["state"] == "error"
+    assert _FakeClient.closed is True  # 失败也要关，不许漏进程
+
+
+def test_mcp_server_malformed_params_does_not_kill_loop(gateway):
+    # F16（P16）：params 给 list 旧代码抛 AttributeError 中断整个
+    # serve_stdio 循环，后续消息全不处理。新代码要回错误响应并继续。
+    _register_all()
+    import io
+
+    from tools.mcp.server import MCPServer
+
+    server = MCPServer(gateway=gateway)
+    bad = server.handle({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": [1],
+    })
+    assert bad is not None and "error" in bad and bad["id"] == 7
+    stdin = io.StringIO(
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": [1]}) + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}) + "\n"
+    )
+    stdout = io.StringIO()
+    server.serve_stdio(stdin=stdin, stdout=stdout)  # 不许抛
+    lines = [json.loads(x) for x in stdout.getvalue().splitlines() if x.strip()]
+    assert any(x.get("id") == 99 and "result" in x for x in lines)  # ping 照常回
+
+
+def test_organizing_judge_config_rejects_bad_env(monkeypatch):
+    # F18（P17）：旧代码环境变量只转类型不校验范围——空主力模型、
+    # 阈值 0、月上限 NaN 都能设进去（NaN 会让超预算提醒永不触发）。
+    import config
+
+    monkeypatch.setenv("SHIER_ORGANIZER_PRIMARY_MODEL", "")
+    with pytest.raises(ValueError):
+        config._organizing_judge_config()
+    monkeypatch.delenv("SHIER_ORGANIZER_PRIMARY_MODEL")
+    monkeypatch.setenv("SHIER_ORGANIZER_FAILURES_TO_FALLBACK", "0")
+    with pytest.raises(ValueError):
+        config._organizing_judge_config()
+    monkeypatch.delenv("SHIER_ORGANIZER_FAILURES_TO_FALLBACK")
+    monkeypatch.setenv("SHIER_ORGANIZER_MONTHLY_CAP_USD", "NaN")
+    with pytest.raises(ValueError):
+        config._organizing_judge_config()
+    monkeypatch.setenv("SHIER_ORGANIZER_MONTHLY_CAP_USD", "inf")
+    with pytest.raises(ValueError):
+        config._organizing_judge_config()
+    # 合法值照常读：显式设的值原样生效。
+    monkeypatch.setenv("SHIER_ORGANIZER_MONTHLY_CAP_USD", "2.5")
+    monkeypatch.setenv("SHIER_ORGANIZER_FAILURES_TO_FALLBACK", "5")
+    cfg = config._organizing_judge_config()
+    assert cfg["monthly_cap_usd"] == 2.5 and cfg["failures_to_fallback"] == 5
+
+
+def test_gateway_schema_union_type_and_items(gateway):
+    # 未编号（P12）：合法 JSON Schema 联合类型 "type":["string","null"]
+    # 旧代码 _SCHEMA_TYPES.get(list) 抛 TypeError 崩网关；数组 items
+    # 子 schema 完全不校验，元素类型不对也放行。
+    from tools.tool_gateway import validate_args
+
+    schema = {
+        "type": "object",
+        "properties": {"text": {"type": ["string", "null"]}},
+        "required": ["text"],
+    }
+    assert validate_args({"text": None}, schema) == ""
+    assert validate_args({"text": "你好"}, schema) == ""
+    assert validate_args({"text": 123}, schema) != ""
+    items_schema = {
+        "type": "object",
+        "properties": {
+            "nums": {"type": "array", "items": {"type": "integer"}},
+        },
+    }
+    assert validate_args({"nums": [1, 2]}, items_schema) == ""
+    assert validate_args({"nums": [1, "x"]}, items_schema) != ""
+    # 经网关执行也不许崩：登记一个带联合类型 schema 的工具实调一次。
+    name = "union_probe_tool"
+    register_tool(
+        name=name, description="探针", parameters=schema, output="",
+        risk_level="low", needs_confirmation=False, source="mcp:probe",
+    )(lambda args: {"ok": True, "data": {"got": args.get("text")}, "error": None})
+    try:
+        out = gateway.execute(name, {"text": None})
+        assert out["decision"] == "ok" and out["result"]["ok"] is True
+    finally:
+        unregister_tools("mcp:probe")

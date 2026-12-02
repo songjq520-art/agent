@@ -149,7 +149,13 @@ class MCPManager:
                 if not server["enabled"]:
                     self._status[name] = {"state": "disabled", "detail": "mcp.json 里 enabled=false。"}
                     continue
-                self._connect_and_register(server)
+                try:
+                    self._connect_and_register(server)
+                except Exception as exc:  # noqa: BLE001 - 单台意外不许跳过后续服务器（F11）
+                    self._status[name] = {
+                        "state": "error", "detail": f"加载出错：{exc}",
+                    }
+                    logger.warning("MCP 服务器 %s 加载出错。", name, exc_info=True)
             self._remember_mtime()
             return self.status()
 
@@ -160,31 +166,53 @@ class MCPManager:
 
     def _connect_and_register(self, server):
         name = server["name"]
+        client = None
         try:
             client = MCPClient(server)
             tools = client.list_tools()
         except ToolError as exc:
+            if client is not None:
+                client.close()  # 握手失败也要关，子进程不许漏（F12）
             self._status[name] = {"state": "error", "detail": str(exc)}
             logger.warning("MCP 服务器 %s 连不上：%s", name, exc)
             return
         except Exception as exc:  # noqa: BLE001 - 单台崩不许拖垮加载
+            if client is not None:
+                client.close()
             self._status[name] = {"state": "error", "detail": f"连接出错：{exc}"}
             logger.warning("MCP 服务器 %s 连接出错。", name, exc_info=True)
             return
         self._clients[name] = client
         allowlist = server.get("tools_allowlist")
         registered = []
+        failed = []
         for tool in tools:
             tool_name = tool.get("name")
             if not tool_name:
                 continue
             if allowlist is not None and tool_name not in allowlist:
                 continue
-            self._register_external_tool(server, client, tool)
+            try:
+                self._register_external_tool(server, client, tool)
+            except Exception as exc:  # noqa: BLE001 - 单个工具登记失败只跳过它（F11）
+                # 如重名 ValueError：一台畸形服务器不许打断整次
+                # 加载、不许让 status 半更新——失败记进 detail。
+                failed.append(tool_name)
+                logger.warning(
+                    "MCP 服务器 %s 的工具 %s 登记失败：%s",
+                    name, tool_name, exc,
+                )
+                continue
             registered.append(tool_name)
+        detail = (
+            f"已登记 {len(registered)} 个工具："
+            f"{', '.join(registered) or '（无）'}"
+        )
+        if failed:
+            detail += f"；{len(failed)} 个登记失败：{', '.join(failed)}"
         self._status[name] = {
-            "state": "ok",
-            "detail": f"已登记 {len(registered)} 个工具：{', '.join(registered) or '（无）'}",
+            "state": "error" if failed and not registered else "ok",
+            "detail": detail,
             "tools": registered,
         }
 

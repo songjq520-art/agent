@@ -2773,10 +2773,19 @@ def start_tool_services(store):
         state_dir = Path(__file__).resolve().parent.parent / "memory"
     timer_service = None
     try:
+        from tools.memory_tool import bound_memory_store
         from tools.timers import TimerService, set_timer_service
 
         timer_service = set_timer_service(
-            TimerService(state_dir / "timers_state.json")
+            TimerService(
+                state_dir / "timers_state.json",
+                # 定时器触发跑在守护线程里（空上下文），读不到请求
+                # 线程用 ContextVar 绑的记忆库——search_memories
+                # 这类 tool 载荷在定时器里恒报“记忆库没启用”
+                # （letter36 评审 F7）。触发时由服务进这个上下文，
+                # 把本进程的记忆库绑回触发线程。
+                context_factory=lambda: bound_memory_store(store),
+            )
         )
     except Exception:
         logger.warning("定时器服务启动失败：定时器工具暂不可用。", exc_info=True)

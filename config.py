@@ -149,30 +149,62 @@ SEMANTIC_JUDGE = {
 #   monthly_cap_usd：每月大模型花费上限（默认 3 美元，超了只提醒、
 #     不断服务，BOOS 2026-11-19 定）。
 #   换模型改这里或设环境变量，不用改 model_router.py 的判断代码。
+#   取值校验（letter36 评审 F18）：环境变量显式设了坏值——模型名
+#     为空、failures_to_fallback < 1、monthly_cap_usd 非正数或
+#     NaN/inf、数字写成非数字——直接抛 ValueError 明确报错，
+#     不许静默带病运行（空模型让路由恒失败、阈值 0 让主力一次
+#     失败就被跳过、NaN 上限让“花超了”比较恒 False、超预算
+#     提醒永不触发）。没设环境变量时用默认值，行为与原来一致。
 def _organizing_judge_config():
     def _int_env(name, default):
-        try:
-            return int(os.environ.get(name, "") or default)
-        except ValueError:
+        raw = os.environ.get(name, "")
+        if not raw.strip():
             return default
+        try:
+            return int(raw)
+        except ValueError:
+            raise ValueError(
+                f"环境变量 {name} 必须是整数，现在是 {raw!r}。"
+            ) from None
 
     def _float_env(name, default):
-        try:
-            return float(os.environ.get(name, "") or default)
-        except ValueError:
+        raw = os.environ.get(name, "")
+        if not raw.strip():
             return default
+        try:
+            return float(raw)
+        except ValueError:
+            raise ValueError(
+                f"环境变量 {name} 必须是数字，现在是 {raw!r}。"
+            ) from None
 
+    def _model_env(name, default):
+        value = os.environ.get(name, default).strip()
+        if not value:
+            raise ValueError(f"环境变量 {name} 是空的——模型名不许为空。")
+        return value
+
+    failures_to_fallback = _int_env("SHIER_ORGANIZER_FAILURES_TO_FALLBACK", 3)
+    if failures_to_fallback < 1:
+        raise ValueError(
+            "环境变量 SHIER_ORGANIZER_FAILURES_TO_FALLBACK 必须 ≥ 1，"
+            f"现在是 {failures_to_fallback}。"
+        )
+    monthly_cap_usd = _float_env("SHIER_ORGANIZER_MONTHLY_CAP_USD", 3.0)
+    if not math.isfinite(monthly_cap_usd) or monthly_cap_usd <= 0:
+        raise ValueError(
+            "环境变量 SHIER_ORGANIZER_MONTHLY_CAP_USD 必须是正数，"
+            f"现在是 {monthly_cap_usd}。"
+        )
     return {
-        "primary_model": os.environ.get(
+        "primary_model": _model_env(
             "SHIER_ORGANIZER_PRIMARY_MODEL", "deepseek-v4-pro"
         ),
-        "fallback_model": os.environ.get(
+        "fallback_model": _model_env(
             "SHIER_ORGANIZER_FALLBACK_MODEL", "deepseek-flash"
         ),
-        "failures_to_fallback": _int_env(
-            "SHIER_ORGANIZER_FAILURES_TO_FALLBACK", 3
-        ),
-        "monthly_cap_usd": _float_env("SHIER_ORGANIZER_MONTHLY_CAP_USD", 3.0),
+        "failures_to_fallback": failures_to_fallback,
+        "monthly_cap_usd": monthly_cap_usd,
     }
 
 

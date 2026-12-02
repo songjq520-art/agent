@@ -9,6 +9,13 @@
 #     （PYTHONIOENCODING/PYTHONUTF8）：客户端按 UTF-8 写管道，
 #     Python 服务器在中文 Windows 上不强制就按 GBK 读 stdin，
 #     中文参数会乱码；显式配置过的值不覆盖。
+#     读响应走后台读行线程＋队列，request() 带截止时间等：
+#     timeout 是真超时——旧实现在请求线程里 readline() 阻塞读，
+#     服务器不回话就永久堵死（letter36 评审 F9）。
+#     子进程环境只给最小白名单＋mcp.json 显式 env/env_from：
+#     宿主的 API Key/密钥一律不随 os.environ 全量继承（F10，
+#     与 tools/commands.py 的 clean_env() 同一条哲学、与
+#     config.py 文件头“用 env_from 显式取”的口径一致）。
 #   - HttpTransport：streamable HTTP，响应认纯 JSON 和 SSE
 #     两种（解析办法沿用 tools/search.py 里 Parallel 客户端的
 #     实测口径），带 Mcp-Session-Id 会话头。
@@ -19,8 +26,10 @@
 
 import json
 import os
+import queue
 import subprocess
 import threading
+import time
 
 import requests
 
@@ -29,19 +38,35 @@ from tools.errors import ToolError
 PROTOCOL_VERSION = "2025-03-26"
 _CLIENT_INFO = {"name": "twelve-mcp-client", "version": "0.1.0"}
 
+# 子进程最小环境白名单（F10）：只给“把进程跑起来”必需的，
+# 宿主的 Key/密钥一律不传——和 tools/commands.py 的
+# _ENV_ALLOWLIST 是同一份口径。要给服务器传值，只许走
+# mcp.json 里显式的 env（字面量）/ env_from（点名取哪几个）。
+_MINIMAL_ENV_KEYS = (
+    "PATH", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec", "PATHEXT",
+    "TEMP", "TMP", "HOME", "USERPROFILE", "LANG", "LC_ALL",
+    "USER", "LOGNAME",
+)
+
+_READ_TIMEOUT = object()  # _read_line 的“等超时了”哨兵
+
 
 class StdioTransport:
     """stdio 传输：拉起子进程，逐行 JSON-RPC。"""
 
     def __init__(self, command, args, env, timeout=60):
         self._timeout = timeout
-        full_env = dict(os.environ)
-        full_env.update(env or {})
+        child_env = {
+            key: os.environ[key]
+            for key in _MINIMAL_ENV_KEYS
+            if key in os.environ
+        }
+        child_env.update(env or {})
         # 默认给子进程强制 UTF-8（理由见文件头）；setdefault
-        # 是“先到先得”：进程环境或服务器配置已显式给了值，
-        # 就用显式值，不许默认覆盖。
-        full_env.setdefault("PYTHONIOENCODING", "utf-8")
-        full_env.setdefault("PYTHONUTF8", "1")
+        # 是“先到先得”：服务器配置已显式给了值，就用显式值，
+        # 不许默认覆盖。
+        child_env.setdefault("PYTHONIOENCODING", "utf-8")
+        child_env.setdefault("PYTHONUTF8", "1")
         try:
             self._proc = subprocess.Popen(
                 [command, *(args or [])],
@@ -52,12 +77,29 @@ class StdioTransport:
                 encoding="utf-8",
                 errors="replace",
                 bufsize=1,
-                env=full_env,
+                env=child_env,
             )
         except OSError as exc:
             raise ToolError(f"MCP 服务器进程拉不起来：{command}：{exc}") from exc
         self._lock = threading.RLock()
         self._next_id = 0
+        self._lines = queue.Queue()
+        self._reader = threading.Thread(
+            target=self._pump, name="mcp-stdio-reader", daemon=True
+        )
+        self._reader.start()
+
+    def _pump(self):
+        """后台读行线程：把子进程 stdout 逐行塞进队列，读完
+        （进程退出/管道关闭）放一个 None 当结束标记。request()
+        在队列上带截止时间等，timeout 才落得了地（F9）。"""
+        try:
+            for line in self._proc.stdout:
+                self._lines.put(line)
+        except Exception:  # noqa: BLE001 - 管道关了/进程没了都算读完
+            pass
+        finally:
+            self._lines.put(None)
 
     def request(self, method, params=None):
         with self._lock:
@@ -67,8 +109,17 @@ class StdioTransport:
             request_id = self._next_id
             self._write({"jsonrpc": "2.0", "id": request_id, "method": method,
                          "params": params or {}})
+            deadline = time.monotonic() + self._timeout
             while True:
-                line = self._read_line()
+                line = self._read_line(deadline)
+                if line is _READ_TIMEOUT:
+                    # 超时后协议状态已不可信（迟到的响应会被误认成
+                    # 下一个请求的响应），关掉子进程：后续调用明确
+                    # 失败，reload 能重连（F9）。
+                    self.close()
+                    raise ToolError(
+                        f"MCP 服务器 {self._timeout:g} 秒没响应，超时。"
+                    )
                 if line is None:
                     raise ToolError("MCP 服务器进程退出了，没等到响应。")
                 line = line.strip()
@@ -101,14 +152,16 @@ class StdioTransport:
         except (OSError, ValueError) as exc:
             raise ToolError(f"给 MCP 服务器写请求失败：{exc}") from exc
 
-    def _read_line(self):
-        # 同步逐行读：请求是串行的，读到对上 id 的响应就返回。
-        # 超时靠上层工具网关的 timeout 兜底（子进程是守护对象，
-        # 进程退出时 readline 自然返回空）。
+    def _read_line(self, deadline):
+        # 在读行队列上等到截止时间：等到一行返回行，进程读完
+        # 返回 None（队列里的结束标记），等超时返回 _READ_TIMEOUT。
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return _READ_TIMEOUT
         try:
-            return self._proc.stdout.readline()
-        except (OSError, ValueError):
-            return None
+            return self._lines.get(timeout=remaining)
+        except queue.Empty:
+            return _READ_TIMEOUT
 
     def close(self):
         proc = self._proc
