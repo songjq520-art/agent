@@ -364,6 +364,65 @@ def test_mcp_config_bad_command_is_error_entry(tmp_path):
     assert load_servers(tmp_path / "missing.json") == []
 
 
+def test_mcp_config_windows_exe_names_match_allowlist(tmp_path):
+    # 沙盒实测 bug：Windows 上解释器文件名带 .exe（全路径更常见），
+    # 旧代码拿 python.exe 直接比对名单 → 不在名单、整台服务器被拒。
+    # 归一后应通过；名单外程序带 .exe 也必须照样拒。
+    from tools.mcp.config import load_servers
+
+    config_path = tmp_path / "mcp.json"
+    config_path.write_text(json.dumps({"servers": [
+        {"name": "pyexe", "command": "python.exe",
+         "args": ["-m", "x"], "enabled": False},
+        {"name": "pyfull", "command": "C:\\Python312\\python.exe",
+         "args": ["-m", "x"], "enabled": False},
+        {"name": "ps", "command": "powershell.exe",
+         "args": [], "enabled": False},
+        {"name": "evil", "command": "evil.exe",
+         "args": [], "enabled": False},
+    ]}), encoding="utf-8")
+    servers = load_servers(config_path)
+    by_name = {s["name"]: s for s in servers}
+    assert "error" not in by_name["pyexe"]   # 剥 .exe 后就是 python
+    assert "error" not in by_name["pyfull"]  # 全路径同理
+    assert "error" in by_name["ps"]          # 名单外，带 .exe 也拒
+    assert "error" in by_name["evil"]
+
+
+def test_stdio_transport_forces_utf8_env(monkeypatch):
+    # 沙盒实测 bug：客户端按 UTF-8 写管道，但没给子进程强制 UTF-8，
+    # Python 服务器在中文 Windows 上按 GBK 读 stdin，中文参数乱码。
+    # 默认应注入 PYTHONIOENCODING/PYTHONUTF8；显式配置不许覆盖。
+    from tools.mcp import client
+
+    captured = {}
+
+    class _FakeProc:
+        stdin = None
+        stdout = None
+
+        def poll(self):
+            return None
+
+    def _fake_popen(argv, **kwargs):
+        captured["env"] = kwargs.get("env") or {}
+        return _FakeProc()
+
+    monkeypatch.setattr(client.subprocess, "Popen", _fake_popen)
+    monkeypatch.delenv("PYTHONIOENCODING", raising=False)
+    monkeypatch.delenv("PYTHONUTF8", raising=False)
+
+    client.StdioTransport("python", ["-m", "x"], {})
+    assert captured["env"]["PYTHONIOENCODING"] == "utf-8"
+    assert captured["env"]["PYTHONUTF8"] == "1"
+
+    client.StdioTransport("python", ["-m", "x"], {
+        "PYTHONIOENCODING": "gbk", "PYTHONUTF8": "0",
+    })
+    assert captured["env"]["PYTHONIOENCODING"] == "gbk"  # 显式配置优先
+    assert captured["env"]["PYTHONUTF8"] == "0"
+
+
 def test_mcp_result_mapping():
     from tools.mcp.bridge import map_internal_result, map_mcp_result
 

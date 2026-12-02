@@ -14,10 +14,13 @@
 #   - 密钥不许写进 mcp.json：env 只放非敏感的字面量；要传密钥
 #     用 env_from 写环境变量名，值从进程环境里取，不落盘；
 #   - stdio 的 command 是“拉起一个子进程”，等于终端权限外延：
-#     命令名（basename）必须在允许名单里（默认 python/python3/
+#     命令名必须在允许名单里（默认 python/python3/
 #     node/npx/uvx/scrapling，可用环境变量
 #     SHIER_MCP_ALLOWED_COMMANDS 逗号分隔覆盖），不在名单的
-#     服务器直接判配置错误、不启动；
+#     服务器直接判配置错误、不启动；比对前先归一（见
+#     _command_key）：Windows 上解释器文件名带 .exe、全路径
+#     也常见，不归一名单在 Windows 上等于全拒；归一只剥
+#     后缀/统一大小写，名单本身不放宽，名单外照样拒；
 #   - 校验不过抛 ValueError 并说清哪台服务器哪儿不对；单台坏
 #     配置不许拖垮整份文件——load_servers 把坏的那台标成
 #     error 条目返回，其余照常。
@@ -43,6 +46,25 @@ def allowed_commands():
     return _DEFAULT_ALLOWED_COMMANDS
 
 
+# Windows 可执行后缀：.exe 是解释器本体（python.exe），
+# .bat/.cmd 是启动器形态（npm 体系的 npx 在 Windows 上就是
+# npx.cmd，只剥 .exe 名单里的 npx 在 Windows 上同样被拒，
+# 与 .exe 是同一个病）。只剥这三类、剥完仍须与名单精确相等。
+_WINDOWS_EXE_SUFFIXES = (".exe", ".bat", ".cmd")
+
+
+def _command_key(command):
+    """命令名归一（只用于与允许名单比对）：兼容 / 与 \\ 两种
+    路径分隔符取文件名，小写化（Windows 文件名不分大小写），
+    再剥掉一个 Windows 可执行后缀。名单外程序剥完仍不在
+    名单里（如 powershell.exe → powershell），照样拒。"""
+    base = re.split(r"[\\/]", str(command))[-1].lower()
+    for suffix in _WINDOWS_EXE_SUFFIXES:
+        if base.endswith(suffix):
+            return base[: -len(suffix)]
+    return base
+
+
 def _normalize_server(raw, index):
     """校验并补全一台服务器的配置，返回规范化字典。
     不合格抛 ValueError（带服务器名/序号）。"""
@@ -63,8 +85,8 @@ def _normalize_server(raw, index):
     if transport == "stdio":
         if not isinstance(command, str) or not command.strip():
             raise ValueError(f"服务器 {name} 是 stdio 传输，必须给 command。")
-        base = Path(command).name
-        if base not in allowed_commands():
+        allowed_keys = {_command_key(c) for c in allowed_commands()}
+        if _command_key(command) not in allowed_keys:
             raise ValueError(
                 f"服务器 {name} 的 command {command!r} 不在允许名单里"
                 f"（{', '.join(allowed_commands())}；可用环境变量 "

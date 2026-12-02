@@ -5,7 +5,10 @@
 #   - StdioTransport：子进程 stdin/stdout 逐行 JSON-RPC；
 #     stderr 直接丢弃（混进 stdout 会污染协议流，服务器的日志
 #     不该从协议通道里读）。请求串行（锁），逐行读到 id 对上的
-#     响应为止，中间的通知跳过。
+#     响应为止，中间的通知跳过。子进程环境默认强制 UTF-8
+#     （PYTHONIOENCODING/PYTHONUTF8）：客户端按 UTF-8 写管道，
+#     Python 服务器在中文 Windows 上不强制就按 GBK 读 stdin，
+#     中文参数会乱码；显式配置过的值不覆盖。
 #   - HttpTransport：streamable HTTP，响应认纯 JSON 和 SSE
 #     两种（解析办法沿用 tools/search.py 里 Parallel 客户端的
 #     实测口径），带 Mcp-Session-Id 会话头。
@@ -34,6 +37,11 @@ class StdioTransport:
         self._timeout = timeout
         full_env = dict(os.environ)
         full_env.update(env or {})
+        # 默认给子进程强制 UTF-8（理由见文件头）；setdefault
+        # 是“先到先得”：进程环境或服务器配置已显式给了值，
+        # 就用显式值，不许默认覆盖。
+        full_env.setdefault("PYTHONIOENCODING", "utf-8")
+        full_env.setdefault("PYTHONUTF8", "1")
         try:
             self._proc = subprocess.Popen(
                 [command, *(args or [])],
