@@ -41,10 +41,23 @@ def default_archive_dir():
 
 
 def skill_content_hash(skill_dir):
-    """技能内容哈希：SKILL.md 全文的 sha256。成绩单记下它，
-    转正检查时和当前内容比对——考完又改过，成绩单作废。"""
-    text = (Path(skill_dir) / "SKILL.md").read_text(encoding="utf-8-sig")
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    """技能内容哈希：SKILL.md 全文＋evals.json 全文一起 sha256。
+    成绩单记下它，转正检查时和当前内容比对——考完又改过技能
+    正文、或把考题本身换了/改了，成绩单都作废（以前只哈希
+    SKILL.md，考后换题旧成绩单照样有效，是个洞）。
+    口径：evals.json 不存在时以固定标记代替其内容参与哈希——
+    「没有考题文件」本身是一个状态，之后补上 evals.json 哈希
+    必然变化、旧成绩单失效（往安全方向失效）。"""
+    skill_dir = Path(skill_dir)
+    digest = hashlib.sha256()
+    digest.update((skill_dir / "SKILL.md").read_bytes())
+    digest.update(b"\n---evals.json---\n")
+    exam_path = skill_dir / EXAM_FILENAME
+    if exam_path.exists():
+        digest.update(exam_path.read_bytes())
+    else:
+        digest.update(b"<missing>")
+    return digest.hexdigest()
 
 
 # ---------- 考题加载 ----------
@@ -77,11 +90,29 @@ def load_exam(skill_dir):
         exam = json.loads(exam_path.read_text(encoding="utf-8"))
     except ValueError as exc:
         raise ValueError(f"考题文件不是合法 JSON：{exam_path}（{exc}）") from exc
+    return _validate_exam(exam, skill_dir)
+
+
+def _validate_exam(exam, skill_dir):
+    """校验考题字典的形状，返回原字典。load_exam（读文件）和
+    run_skill_evals 的 exam= 直传参数共用这一套校验——直传不许
+    绕过校验开后门（空 checks、重复 id 这类带病考题从哪条路
+    进来都拦）。skill 字段写了就必须与技能目录名一致：成绩单
+    按目录名存档、转正按目录名查，名字对不上会永远查不到
+    成绩单、把正常转正卡死，所以加载时就报错明说。"""
+    skill_dir = Path(skill_dir)
     if not isinstance(exam, dict):
-        raise ValueError(f"考题文件顶层必须是对象：{exam_path}")
+        raise ValueError("考题顶层必须是对象。")
+    skill_field = exam.get("skill")
+    if skill_field is not None and skill_field != skill_dir.name:
+        raise ValueError(
+            f"考题里的 skill 是 {skill_field!r}，和技能目录名 "
+            f"{skill_dir.name!r} 对不上：成绩单按目录名存档/查询，"
+            "名字不一致会永远查不到成绩单。把 skill 改成目录名。"
+        )
     cases = exam.get("cases")
     if not isinstance(cases, list) or not cases:
-        raise ValueError(f"考题文件 cases 必须是非空列表：{exam_path}")
+        raise ValueError("考题 cases 必须是非空列表。")
     seen_ids = set()
     for case in cases:
         if not isinstance(case, dict) or not case.get("id"):
@@ -195,11 +226,17 @@ def run_skill_evals(skill_dir, executor, archive_dir=None, exam=None):
     （形状见文件头）。单条用例执行抛异常，只算这条不过，
     原因记进成绩单，不许带崩整轮。
     archive_dir：成绩单存哪，不传用 default_archive_dir()。
-    exam：直接传已加载的考题（测试/调用方已加载时用），不传
-    从技能目录读 evals.json。"""
+    exam：直接传考题字典（测试/调用方已加载时用），不传从
+    技能目录读 evals.json。直传的考题同样过 _validate_exam
+    全套校验，不许绕过校验（空 checks 之类直接报错）。"""
     skill_dir = Path(skill_dir)
-    exam = exam if exam is not None else load_exam(skill_dir)
-    skill_name = exam.get("skill") or skill_dir.name
+    if exam is None:
+        exam = load_exam(skill_dir)
+    else:
+        exam = _validate_exam(exam, skill_dir)
+    # 成绩单命名统一用目录名（与转正检查的查询口径一致；
+    # exam.skill 只作一致性校验，不拿来命名）。
+    skill_name = skill_dir.name
     content_hash = skill_content_hash(skill_dir)
     case_results = []
     for case in exam["cases"]:
@@ -213,7 +250,8 @@ def run_skill_evals(skill_dir, executor, archive_dir=None, exam=None):
             error = f"执行函数出错：{exc}"
         case_results.append({
             "id": case["id"],
-            "passed": error is None and all(c["passed"] for c in checks),
+            "passed": error is None and bool(checks)
+                      and all(c["passed"] for c in checks),
             "checks": checks,
             "error": error,
         })

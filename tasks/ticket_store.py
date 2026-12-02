@@ -42,6 +42,19 @@ TICKET_STATUSES = (
 )
 TERMINAL_STATUSES = ("done", "cancelled")
 
+# 合法状态转移表（update_status 专用，最小合理集）：
+# - claimed 只许 claim_task 进入、release_task 退出，所以表里
+#   没有任何一行以 claimed 为目标，也没有 claimed→open
+#   （回 open 是 release_task 的事，它同时清认领）；
+# - 终态 done/cancelled 不在表里——进了终态就出不来，
+#   不许 done 改回 open 把干完的活「复活」。
+STATUS_TRANSITIONS = {
+    "open": ("in_progress", "blocked", "done", "cancelled"),
+    "claimed": ("in_progress", "blocked", "done", "cancelled"),
+    "in_progress": ("blocked", "done", "cancelled"),
+    "blocked": ("in_progress", "done", "cancelled"),
+}
+
 # 认领默认有效期：30 分钟。干长活自己续（再 claim 一次就是续期）。
 DEFAULT_CLAIM_TTL_SECONDS = 1800
 
@@ -202,21 +215,46 @@ class TicketStore:
     # ---------- 状态 / 备注 ----------
 
     def update_status(self, ticket_id, status, actor=None, note=None):
-        """改工单状态。status 必须是 6 种之一；claimed 不许直接
-        设（必须走 claim_task 认领，锁才有意义）。done/cancelled
-        时认领自动释放（history 留痕）。返回改好的工单；
-        工单不存在抛 ValueError。"""
+        """改工单状态。三道关：
+        - status 必须是 6 种之一；claimed 不许直接设（必须走
+          claim_task 认领，锁才有意义）；
+        - 转移必须在 STATUS_TRANSITIONS 表里：终态 done/cancelled
+          不许再转出，六态不许任意乱跳；
+        - 工单有未过期认领时，只有认领人（actor==认领的
+          worker_id）能改它的状态，非认领人抛 ValueError——
+          不然认领锁形同虚设（别人顺手标个 done 就把活关了）。
+          actor=None 视为系统调用（工具层 actor 是可选参数、
+          内部可信调用方可以不带），跳过认领人校验，但转移表
+          照样管（终态对谁都不可逆）。
+        done/cancelled 时认领自动释放（history 留痕）。返回改好
+        的工单；工单不存在抛 ValueError。"""
         if status not in TICKET_STATUSES:
             raise ValueError(f"工单状态只认 {TICKET_STATUSES}，不是 {status!r}。")
         if status == "claimed":
             raise ValueError("claimed 状态不许直接设，用 claim_task 认领。")
-        _, now_iso = _now_pair()
+        now_epoch, now_iso = _now_pair()
 
         def _apply(data):
             ticket = data.get(ticket_id)
             if ticket is None:
                 raise ValueError(f"没有这张工单：{ticket_id}")
             old = ticket.get("status")
+            if status not in STATUS_TRANSITIONS.get(old, ()):
+                raise ValueError(
+                    f"工单状态不许从 {old} 直接转到 {status}"
+                    "（终态 done/cancelled 不可逆，其余按转移表走）。"
+                )
+            claim = ticket.get("claim")
+            if (
+                claim
+                and actor is not None
+                and not self._claim_expired(ticket, now_epoch)
+                and actor != claim.get("worker_id")
+            ):
+                raise ValueError(
+                    f"这张单正被 {claim.get('worker_id')} 认领，"
+                    f"{actor} 不能改它的状态（认领没过期，先等人家干完或释放）。"
+                )
             ticket["status"] = status
             ticket["updated_at"] = now_iso
             detail = f"状态 {old} → {status}"

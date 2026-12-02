@@ -422,3 +422,114 @@ def test_mcp_exposure_only_readonly_ticket_tools(ticket_tools):
     for write_tool in ("create_task", "update_task_status", "add_task_note",
                        "claim_task", "release_task"):
         assert write_tool not in names
+
+
+# ================= 修复回归（2026-12-02 复查五缺点） =================
+
+def test_update_status_claim_holder_only(store):
+    """修复一：有未过期认领时，非认领人改状态必须被拒，
+    不然认领锁形同虚设；认领人自己改可以，进终态自动释放
+    认领的原有行为保留。"""
+    tid = store.create("认领中的单", WHY)["id"]
+    store.claim_task(tid, "shier")
+    with pytest.raises(ValueError):
+        store.update_status(tid, "in_progress", actor="guifei")
+    ticket = store.update_status(tid, "in_progress", actor="shier")
+    assert ticket["status"] == "in_progress"
+    ticket = store.update_status(tid, "done", actor="shier")
+    assert ticket["claim"] is None
+
+
+def test_update_status_expired_claim_not_protected(store):
+    """修复一边界：认领已过期的，别人可以改状态（不被陈锁挡住）。"""
+    tid = store.create("认领过期的单", WHY)["id"]
+    t0 = 1_700_000_000.0  # 2023 年，认领 60 秒后早已过期
+    store.claim_task(tid, "shier", ttl_seconds=60, now=t0)
+    ticket = store.update_status(tid, "in_progress", actor="guifei")
+    assert ticket["status"] == "in_progress"
+
+
+def test_update_status_terminal_irreversible(store):
+    """修复一：终态 done/cancelled 不许再转出。"""
+    tid = store.create("终态单", WHY)["id"]
+    store.update_status(tid, "done")
+    with pytest.raises(ValueError):
+        store.update_status(tid, "open")
+    with pytest.raises(ValueError):
+        store.update_status(tid, "in_progress")
+    tid2 = store.create("作废单", WHY)["id"]
+    store.update_status(tid2, "cancelled")
+    with pytest.raises(ValueError):
+        store.update_status(tid2, "open")
+
+
+def test_update_status_illegal_transition(store):
+    """修复一：转移表之外的乱跳（如 blocked 直接回 open）被拒。"""
+    tid = store.create("乱跳单", WHY)["id"]
+    store.update_status(tid, "blocked")
+    with pytest.raises(ValueError):
+        store.update_status(tid, "open")
+
+
+def test_injected_exam_goes_through_validation(tmp_path):
+    """修复二：exam= 直传的考题必须过同一套校验——空 checks、
+    重复 id 都直接报错，不许 all([]) 判过。"""
+    skill_dir = _make_skill(tmp_path, {
+        "skill": "demo-skill", "version": 1,
+        "cases": [{"id": "ok", "input": "i",
+                   "checks": [{"type": "contains", "text": "x"}]}],
+    })
+    empty_checks = {"skill": "demo-skill", "cases": [
+        {"id": "empty", "input": "i", "checks": []},
+    ]}
+    with pytest.raises(ValueError):
+        evals.run_skill_evals(
+            skill_dir, lambda text: "x",
+            archive_dir=tmp_path / "arch", exam=empty_checks,
+        )
+    dup_ids = {"skill": "demo-skill", "cases": [
+        {"id": "a", "input": "i",
+         "checks": [{"type": "contains", "text": "x"}]},
+        {"id": "a", "input": "i",
+         "checks": [{"type": "contains", "text": "x"}]},
+    ]}
+    with pytest.raises(ValueError):
+        evals.run_skill_evals(
+            skill_dir, lambda text: "x",
+            archive_dir=tmp_path / "arch", exam=dup_ids,
+        )
+
+
+def test_promotion_blocked_when_exam_changed_after_run(tmp_path):
+    """修复三：考完只改 evals.json（SKILL.md 不动），旧成绩单
+    也必须失效——转正哈希要盖住考题本身。"""
+    import json
+
+    skill_copy = tmp_path / "agent-reach"
+    shutil.copytree(AGENT_REACH_DIR, skill_copy)
+    archive = tmp_path / "evals"
+    report = evals.run_skill_evals(skill_copy, _fake_agent, archive_dir=archive)
+    assert report["all_passed"] is True
+    exam_path = skill_copy / "evals.json"
+    exam = json.loads(exam_path.read_text(encoding="utf-8"))
+    exam["version"] = 99
+    exam_path.write_text(json.dumps(exam, ensure_ascii=False), encoding="utf-8")
+    check = evals.check_promotion_readiness(skill_copy, archive_dir=archive)
+    assert check["ok"] is False
+    assert "过期" in check["reason"]
+
+
+def test_exam_skill_name_must_match_dir(tmp_path):
+    """修复四：evals.json 的 skill 与目录名不一致，加载时就
+    报错明说，不许等到转正时永远查不到成绩单。"""
+    skill_dir = _make_skill(tmp_path, {
+        "skill": "different-name", "version": 1,
+        "cases": [{"id": "c", "input": "i",
+                   "checks": [{"type": "contains", "text": "x"}]}],
+    })
+    with pytest.raises(ValueError):
+        evals.load_exam(skill_dir)
+    with pytest.raises(ValueError):
+        evals.run_skill_evals(
+            skill_dir, lambda text: "x", archive_dir=tmp_path / "arch"
+        )

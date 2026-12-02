@@ -36,6 +36,10 @@ memory/*.json*
 # 对话全文记录（38 号：每场对话一份全文，只保存在本地，不上传）
 memory/conversation_transcripts/
 
+# 技能考题成绩单存档（skills/evals.py 生成，本地验收材料，不上传；
+# memory/*.json* 的 * 不跨目录，盖不住这个子目录，单独写一行）
+memory/skill_evals/
+
 # 各人本地自己生成，不同步），memories-backup-*.json 是重嵌脚本的备份。
 memory/memories-backup-*.json
 
