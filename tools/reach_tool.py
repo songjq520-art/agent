@@ -24,7 +24,10 @@
 #     2026-12-03 笔记本实测 bili-cli 0.6.2 后已按真实契约
 #     收紧：调用带 --json（search 还要 --type video——默认
 #     搜的是用户；hot 没有 --limit、条数用 -n），按其信封
-#     结构解析；认不出的形状仍回原文截断，绝不编数据）。
+#     结构解析；认不出的形状仍回原文截断，绝不编数据；
+#     子进程 env 钉 PYTHONIOENCODING=utf-8、这边按 UTF-8
+#     解——它原先按系统代码页写 stdout，结果含代码页编
+#     不了的字符会 UnicodeEncodeError 崩掉，见 _bili_env）。
 # 第二期（不在本版）：小红书、Twitter、Reddit——要 cookie 或
 #   MCP 服务（mcporter），涉及账号凭据，等 BOOS 单独拍板再接。
 #
@@ -46,8 +49,8 @@
 #   签名 MSI 本体、不被拦，没有也不需要侧门。
 
 import json
-import locale
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -104,20 +107,22 @@ def _interpreter_argv(exe, rest):
     return [sys.executable, "-c", code, *rest]
 
 
-def _spawn(argv, timeout, encoding, label):
+def _spawn(argv, timeout, encoding, label, env=None):
     """实际跑一条命令；超时翻译成 ToolError（label 是给人看
     的命令名——侧门形态下 argv[0] 是 python 路径，别把它
-    报进错误信息里）。"""
+    报进错误信息里）。env 是给子进程的完整环境（None＝继承
+    本进程环境）；正门与侧门两次启动都原样带上。"""
     try:
         return subprocess.run(
             argv, capture_output=True, text=True,
             encoding=encoding, errors="replace", timeout=timeout,
+            env=env,
         )
     except subprocess.TimeoutExpired:
         raise ToolError(f"{label} 跑了 {timeout} 秒没回来，这次没拿到结果。")
 
 
-def _run_cli_marked(argv, timeout=60, encoding="utf-8"):
+def _run_cli_marked(argv, timeout=60, encoding="utf-8", env=None):
     """同 _run_cli，另返回这次是否走了侧门（doctor 用它如实
     标注 doctor_report 的来路，不把侧门成功报成失败）。"""
     exe = argv[0]
@@ -129,7 +134,7 @@ def _run_cli_marked(argv, timeout=60, encoding="utf-8"):
         )
     via_fallback = False
     try:
-        proc = _spawn(argv, timeout, encoding, exe)
+        proc = _spawn(argv, timeout, encoding, exe, env=env)
     except FileNotFoundError as exc:
         # which 刚说在、启动却找不到：如实报，不许走侧门掩盖。
         raise ToolError(f"{exe} 启动失败：{exc}") from exc
@@ -140,7 +145,7 @@ def _run_cli_marked(argv, timeout=60, encoding="utf-8"):
         if fallback is None:
             raise ToolError(f"{exe} 启动失败：{exc}") from exc
         try:
-            proc = _spawn(fallback, timeout, encoding, exe)
+            proc = _spawn(fallback, timeout, encoding, exe, env=env)
         except OSError as exc2:
             raise ToolError(
                 f"{exe} 启动失败：直接启动被拦（{exc}），"
@@ -157,15 +162,16 @@ def _run_cli_marked(argv, timeout=60, encoding="utf-8"):
     return out, via_fallback
 
 
-def _run_cli(argv, timeout=60, encoding="utf-8"):
+def _run_cli(argv, timeout=60, encoding="utf-8", env=None):
     """跑一条上游 CLI，返回 stdout 文本。失败抛 ToolError，
     原因说清（没装/超时/非零退出都分开说）。绝不走 shell。
-    encoding 默认 UTF-8；bili-cli 在中文 Windows 上按系统
-    代码页输出，调它时传 _bili_encoding()，不然中文全是乱码。
+    encoding 默认 UTF-8；env 可给子进程钉环境变量（bili 调用
+    传 _bili_env() 把它钉成 UTF-8 输出，见 _bili_env）。
     启动器 exe 在启动层被拦（OSError，如 WinError 4551）时，
-    有侧门的命令自动改走解释器入口重试一次（见文件头）。"""
+    有侧门的命令自动改走解释器入口重试一次（见文件头），
+    env 两次启动都带。"""
     text, _via_fallback = _run_cli_marked(
-        argv, timeout=timeout, encoding=encoding)
+        argv, timeout=timeout, encoding=encoding, env=env)
     return text
 
 
@@ -408,11 +414,20 @@ def _github_repo(args):
 
 # ---------- Bilibili（bili-cli） ----------
 
-def _bili_encoding():
-    """bili-cli 的输出编码：它跟随所在系统的代码页（中文
-    Windows 是 GBK），用 locale 的首选编码解；UTF-8 环境下
-    拿到的就是 UTF-8，不受影响。"""
-    return locale.getpreferredencoding(False) or "utf-8"
+def _bili_env():
+    """bili 子进程的环境：钉死 PYTHONIOENCODING=utf-8。
+
+    bili-cli 经 click 按所在系统的代码页写 stdout（中文
+    Windows 是 GBK）。老口径是这边按 locale 解码对齐它，
+    但 2026-12-03 沙盒实测发现更狠的坑：搜索结果里出现
+    GBK 编不了的字符（如 \uB048）时，它写到一半触发
+    UnicodeEncodeError、退出码 1，整条搜索全丢（hot 本轮
+    恰好全在 GBK 内才没事）。所以改成从源头钉住：让子
+    进程全程按 UTF-8 写，这边按 UTF-8 解（调用点配套
+    传 encoding="utf-8"），bili 调用全程 UTF-8 口径一致。"""
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
 
 def _bilibili_result(item):
@@ -532,10 +547,11 @@ def _bilibili_search(args):
                 "error": "搜索词不能以 - 开头（会被上游当成命令选项）。"}
     try:
         # bili-cli 实测口径：默认搜的是用户，必须 --type video；
-        # --json 才有稳定结构（默认输出是 YAML）。
+        # --json 才有稳定结构（默认输出是 YAML）；输出编码
+        # 靠 env 钉 UTF-8、这边按 UTF-8 解（见 _bili_env）。
         text = _run_cli(
             ["bili", "search", "--type", "video", "--json", query],
-            timeout=60, encoding=_bili_encoding(),
+            timeout=60, encoding="utf-8", env=_bili_env(),
         )
     except ToolError as exc:
         return _fail(exc)
@@ -547,10 +563,11 @@ def _bilibili_search(args):
 def _bilibili_hot(args):
     limit = args.get("limit") or 10
     try:
-        # bili-cli 实测口径：hot 没有 --limit 选项，条数用 -n。
+        # bili-cli 实测口径：hot 没有 --limit 选项，条数用 -n；
+        # 输出编码同样钉 UTF-8（见 _bili_env）。
         text = _run_cli(
             ["bili", "hot", "--json", "-n", str(limit)],
-            timeout=60, encoding=_bili_encoding(),
+            timeout=60, encoding="utf-8", env=_bili_env(),
         )
     except ToolError as exc:
         return _fail(exc)

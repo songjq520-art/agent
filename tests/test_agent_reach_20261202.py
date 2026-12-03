@@ -432,6 +432,67 @@ def test_bilibili_argv_matches_real_cli(monkeypatch):
     assert hot_argv == ["bili", "hot", "--json", "-n", "7"]
 
 
+_BILI_SEARCH_NONGBK_SAMPLE = json.dumps({
+    "ok": True, "schema_version": "1",
+    "data": [
+        {"id": "BV1xx411c7mD", "bvid": "BV1xx411c7mD",
+         "title": "韩语字符 \uB048 与 emoji 🔥 混排，GBK 编不了",
+         "author": "测试UP主", "play": 42, "duration": "1:00"},
+    ],
+}, ensure_ascii=False)
+
+
+def test_bilibili_search_nongbk_sample_and_utf8_contract(monkeypatch):
+    # 2026-12-03 沙盒实测的编码坑：bili-cli 经 click 按 GBK
+    # 写 stdout，搜索结果含 GBK 编不了的字符（\uB048）时
+    # UnicodeEncodeError、退出 1。修法：子进程 env 钉
+    # PYTHONIOENCODING=utf-8、这边按 UTF-8 解。此测试锁两头：
+    # 非 GBK 样本解析不崩、字段原样；search/hot 两条调用都
+    # 必须带 UTF-8 口径（encoding 与 env）。
+    seen_kw = []
+
+    def fake(argv, timeout=60, **kw):
+        seen_kw.append(kw)
+        return _BILI_SEARCH_NONGBK_SAMPLE
+
+    monkeypatch.setattr(reach_tool, "_run_cli", fake)
+    out = reach_tool._bilibili_search({"query": "测试"})
+    reach_tool._bilibili_hot({"limit": 3})
+    assert out["ok"] is True
+    results = out["data"]["results"]
+    assert len(results) == 1
+    assert results[0]["title"] == "韩语字符 \uB048 与 emoji 🔥 混排，GBK 编不了"
+    assert results[0]["author"] == "测试UP主"
+    assert results[0]["play_count"] == 42
+    assert results[0]["url"] == "https://www.bilibili.com/video/BV1xx411c7mD"
+    assert len(seen_kw) == 2
+    for kw in seen_kw:
+        assert kw.get("encoding") == "utf-8"
+        env = kw.get("env") or {}
+        assert env.get("PYTHONIOENCODING") == "utf-8"
+
+
+def test_run_cli_env_survives_side_door_fallback(monkeypatch):
+    # env 必须一路传到子进程、正门侧门两次启动都带：沙盒
+    # 实测里 bili 正是经侧门拉起的，侧门丢了 env，
+    # PYTHONIOENCODING 就钉不住、编码坑照样崩。
+    _all_installed(monkeypatch)
+    seen_envs = []
+
+    def fake_run(argv, **kw):
+        seen_envs.append(kw.get("env"))
+        if len(seen_envs) == 1:
+            raise OSError(4551, "blocked")
+        return _completed("侧门输出")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    env = {"PYTHONIOENCODING": "utf-8", "MARKER": "1"}
+    out = reach_tool._run_cli(
+        ["bili", "hot", "--json", "-n", "3"], timeout=10, env=env)
+    assert out == "侧门输出"
+    assert seen_envs == [env, env]
+
+
 # ---- 侧门：启动器 exe 被系统策略拦时回退解释器入口（2026-12-03） ----
 # 笔记本实测：pip 启动器 exe 被 SAC 拦（WinError 4551），
 # python -m yt_dlp / -c 调入口函数可跑。以下用替身模拟
