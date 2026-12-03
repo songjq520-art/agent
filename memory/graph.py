@@ -2,9 +2,9 @@
 # 图谱推理第一期（2026-11-18）：给记忆织一张网，找的时候顺着网走。
 # 做法（设计方案第四、五节）：
 #   - 图是索引，不是账本：从账本事件里长出来，坏了从账本重建，
-#     跟 mem0 一个待遇；原话只在账本里，图里不存原话全文，只存
-#     “哪条记忆连着哪个实体”（记忆节点的 text 只是一句短标题，
-#     用来排错，不超过 15 个字）。
+#     跟 mem0 一个待遇；原话全文只在账本里，图里只存“哪条记忆连
+#     着哪个实体”——记忆节点的 text 是原话前 15 字截断的短标题
+#     （作排错用，就是原话的前 15 字，不是另写的话，见 D5 口径）。
 #   - 节点两种：记忆节点（id 是账本 add 事件的 key，原话 + created_at
 #     的哈希）+ 实体节点（id 是 "ent:" + 归一化后的实体名）。
 #   - 边三种：记忆—实体边（mentions，权重 1.0）、实体—实体边
@@ -54,6 +54,10 @@ from memory.graph_entities import (
 )
 
 GRAPH_VERSION = 1
+# 失效时间实在拿不到时的占位（D1）：检索只看 invalid_at 有没有值，
+# 占位保证已失效的边不会被当成有效；edges_at 这类按时间点回查的
+# 地方对占位值按“时间未知”理解，不要拿它当时钟比大小。
+INVALID_TS_UNKNOWN = "unknown"
 GRAPH_DAMPING = 0.5
 GRAPH_ITERATIONS = 20
 GRAPH_PASSAGE_WEIGHT = 0.05
@@ -84,8 +88,9 @@ _POSITIVE_UNDIRECTED_KINDS = frozenset(
     )
 )
 
-# 记忆节点标题：只是一句短标题，用来排错，不超过 15 个字——
-# 原话不进图（设计方案第五节第 1 条）。
+# 记忆节点标题：原话前 15 字截断的短标题（超长加省略号），只作排错用。
+# 口径（D5，2026-12-02 按实现修正）：图里不存原话全文，但短标题就是
+# 原话的前 15 字、不是另写的话——别按“图里绝无原文”做隐私判断。
 def _memory_title(text):
     cleaned = (text or "").strip().replace("\n", " ")
     if len(cleaned) <= GRAPH_NODE_TITLE_MAX:
@@ -143,6 +148,10 @@ class MemoryGraph:
         except (OSError, ValueError):
             return False
         if not isinstance(payload, dict):
+            return False
+        # 版本号对不上（或没写）就当读坏了，调用方从账本重建（D5）：
+        # 免得将来格式升级时旧快照被新代码静默按新格式误读。
+        if payload.get("version") != GRAPH_VERSION:
             return False
         nodes = payload.get("nodes")
         edges = payload.get("edges")
@@ -489,6 +498,9 @@ class MemoryGraph:
 
         时间是 ISO 字符串（和账本 ts 同格式，字符串比较即可）。
         valid_at 为空按「一直成立」算，invalid_at 为空按「还没废」算。
+        invalid_at 是 INVALID_TS_UNKNOWN 占位（确知失效、时刻不明）
+        时，任何时间点都不算成立——占位串不许参与字符串比较，
+        否则恒大于 ISO 时间、会把死边判活。
         """
         if not when:
             return []
@@ -498,6 +510,8 @@ class MemoryGraph:
                 continue
             valid_at = edge.get("valid_at")
             invalid_at = edge.get("invalid_at")
+            if invalid_at == INVALID_TS_UNKNOWN:
+                continue
             if valid_at and str(valid_at) > str(when):
                 continue
             if invalid_at and str(when) >= str(invalid_at):
@@ -514,10 +528,39 @@ class MemoryGraph:
         """
         return [dict(e) for e in self.edges if e.get("kind") not in KNOWN_EDGE_KINDS]
 
+    def _recompute_cooccurrence_for_memory(self, key):
+        """一条记忆的实体两两共现边按现行有效记忆重算（D2）。
+
+        共现权重只在 add_memory 时现算，记忆失效/复活后没人重算就会
+        长期偏高/偏低——失效与同步路径都过这里补上。实体名单优先用
+        记忆节点里记的，节点不在时从 mentions 边现推。
+        """
+        mem_id = memory_node_id(key)
+        node = self.nodes.get(mem_id) or {}
+        names = list(node.get("entities") or [])
+        if not names:
+            for edge in self.edges:
+                if edge.get("kind") != EDGE_MENTIONS:
+                    continue
+                if edge.get("from") == mem_id:
+                    other = edge.get("to")
+                elif edge.get("to") == mem_id:
+                    other = edge.get("from")
+                else:
+                    continue
+                if isinstance(other, str) and other.startswith("ent:"):
+                    name = other[4:]
+                    if name not in names:
+                        names.append(name)
+        for i in range(len(names)):
+            for j in range(i + 1, len(names)):
+                self._recompute_cooccurrence(names[i], names[j])
+
     def mark_invalid(self, key, invalid_at):
         """一条记忆失效（被取代/删除）：它连出去的边都标 invalid_at。
 
         边不删，只标——原话和边都留着，问“以前”时还能顺着找回来。
+        标完把这条记忆贡献的共现边权重按现行有效记忆重算（D2）。
         """
         if not key:
             return
@@ -526,33 +569,69 @@ class MemoryGraph:
             if edge.get("from") == mem_id or edge.get("to") == mem_id:
                 if not edge.get("invalid_at"):
                     edge["invalid_at"] = invalid_at
+        self._recompute_cooccurrence_for_memory(key)
 
     def sync_validity(self, key_states, invalid_ts_by_key=None):
         """按账本状态同步边的有效期（单一事实来源是账本）。
 
         key_states：ledger.resolve_state 的 key_states（key → current /
         superseded / dormant / deleted）；invalid_ts_by_key：key → 被取
-        代/删除的那个事件的时间（没有就按已有的 invalid_at 留着，
-        再没有就写 None——PPR 只看 invalid_at 有没有值，不看具体时间）。
-        睡着的（dormant）不标失效：它是衰减标签，不是“不是当前了”，
-        边照常走（和 project_and_filter 同一套口径）。
-        失效的边标上，被 revive 回 current 的边把 invalid_at 清掉。
+        代/删除的那个事件的时间。
+        判定口径（D1，2026-12-02 修）：整条边一起判，与边的存储方向
+        无关——任一记忆端点失效（superseded / deleted）整边即失效；
+        只有全部记忆端点都是 current 时才清零 invalid_at；端点里有
+        dormant（衰减标签，不是失效）或状态未知时不动这条边。
+        失效时间优先用 invalid_ts_by_key 给的事件时间；拿不到就写
+        INVALID_TS_UNKNOWN 占位（确知失效、时刻不明）——不许拿边
+        自己的 valid_at 冒充失效时间（那会让边在自己的有效期内就
+        从时间点回查里消失），更不许写 None 把已失效的边留成
+        “有效”（检索只看 invalid_at 有没有值）。
+        同步里有效性变过的记忆，其共现边权重按现行有效记忆重算（D2）。
         """
         invalid_ts_by_key = invalid_ts_by_key or {}
+        key_states = key_states or {}
+        affected = set()
         for edge in self.edges:
-            for node_id in (edge.get("from"), edge.get("to")):
-                if not isinstance(node_id, str) or not node_id.startswith("mem:"):
-                    continue
-                key = node_id[4:]
-                state = (key_states or {}).get(key)
-                if state in (
+            mem_keys = [
+                node_id[4:]
+                for node_id in (edge.get("from"), edge.get("to"))
+                if isinstance(node_id, str) and node_id.startswith("mem:")
+            ]
+            if not mem_keys:
+                continue
+            states = [key_states.get(key) for key in mem_keys]
+            if any(
+                state
+                in (
                     _ledger.LEDGER_STATE_SUPERSEDED,
                     _ledger.LEDGER_STATE_DELETED,
-                ):
-                    if not edge.get("invalid_at"):
-                        edge["invalid_at"] = invalid_ts_by_key.get(key)
-                elif state == _ledger.LEDGER_STATE_CURRENT:
+                )
+                for state in states
+            ):
+                if not edge.get("invalid_at"):
+                    ts = None
+                    for key, state in zip(mem_keys, states):
+                        if state in (
+                            _ledger.LEDGER_STATE_SUPERSEDED,
+                            _ledger.LEDGER_STATE_DELETED,
+                        ) and invalid_ts_by_key.get(key):
+                            ts = invalid_ts_by_key[key]
+                            break
+                    if ts is None:
+                        ts = INVALID_TS_UNKNOWN
+                    edge["invalid_at"] = ts
+                # 失效端点牵连的共现权重都要重算（哪怕这条边之前
+                # 就已经标了失效——权重可能从没跟着纠正过）。
+                affected.update(mem_keys)
+            elif all(
+                state == _ledger.LEDGER_STATE_CURRENT for state in states
+            ):
+                if edge.get("invalid_at"):
                     edge["invalid_at"] = None
+                    affected.update(mem_keys)
+            # 其余（端点含 dormant / 未知状态）：不动。
+        for key in affected:
+            self._recompute_cooccurrence_for_memory(key)
 
     # ---------- 从账本重建 ----------
 

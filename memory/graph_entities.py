@@ -91,10 +91,77 @@ HABIT_WORDS = (
     "运动",
 )
 
-# 基金代码：6 位数字（019441 这种）。注意：代码和基金名是两个节点，
-# 不并成一个——同一条记忆里同时出现才连起来（设计方案的例子：
-# 定投 5 块 → 万家纳指 → 019441 → 基金，一跳一跳走过去）。
-_FUND_CODE_RE = re.compile(r"\d{6}")
+# 基金代码：6 位数字（019441 这种），前后不能再挨着数字（长串数字
+# 里的一截不算代码）。注意：代码和基金名是两个节点，不并成一个——
+# 同一条记忆里同时出现才连起来（设计方案的例子：定投 5 块 →
+# 万家纳指 → 019441 → 基金，一跳一跳走过去）。
+# D3（2026-12-02 修）：光是 6 位数字不能就认基金——会议室号、金额、
+# 订单号都会中招。认代码要过一道语境门槛（见 _is_fund_code）：
+# 已知代码表命中，或者原话里有基金名，或者代码附近有基金语境词。
+_FUND_CODE_RE = re.compile(r"(?<!\d)\d{6}(?!\d)")
+
+# 已知基金代码表（BOOS 持仓 / 常提的几只，命中即认，不要求语境词；
+# BOOS 提了新基金就往里加）。
+KNOWN_FUND_CODES = frozenset(
+    (
+        "019441",  # 万家纳指 A
+        "019442",  # 万家纳指 C
+        "019172",  # 摩根纳指
+        "017641",  # 摩根标普
+        "040046",  # 华安纳指
+        "006373",  # 国富全球科技互联
+        "016452",  # 南方纳指
+    )
+)
+
+# 基金语境词：未知代码附近（前后一小段窗口内）有这些词才认。
+FUND_CONTEXT_WORDS = ("基金", "代码", "定投", "申购", "赎回", "净值", "持仓")
+_FUND_CONTEXT_WINDOW = 12
+
+
+def _is_fund_code(text, match):
+    """一个 6 位数字命中算不算基金代码（D3 的语境门槛）。
+
+    三条任一成立即认：代码在已知代码表里；原话里出现了基金名
+    （代码多半就是它的代码）；代码前后窗口内有基金语境词。
+    """
+    if match.group(0) in KNOWN_FUND_CODES:
+        return True
+    if any(name in text for name in FUND_NAMES):
+        return True
+    start = max(0, match.start() - _FUND_CONTEXT_WINDOW)
+    end = match.end() + _FUND_CONTEXT_WINDOW
+    window = text[start:end]
+    return any(word in window for word in FUND_CONTEXT_WORDS)
+
+
+# 常见姓氏（单字联系人防误认用，D4）：单字联系人的前一个字是姓氏
+# 时，这个字多半是别人姓名的后半截（“李斌”里的斌、“王忱”里的忱），
+# 不是联系人本人，不认。
+_COMMON_SURNAMES = frozenset(
+    "王李张刘陈杨黄赵周吴徐孙胡朱高林何郭马罗梁宋郑谢韩唐冯于董萧程曹袁邓"
+    "许傅沈曾彭吕苏卢蒋蔡贾丁魏薛叶阎余潘杜戴夏钟汪田任姜范方石姚谭廖邹"
+    "熊金陆郝孔白崔康毛邱秦江史顾侯邵孟龙万段钱汤尹黎易常武莫贺赖龚文"
+)
+
+
+def _contact_mentioned(text, name):
+    """联系人在原话里算不算出现（D4：单字名加边界）。
+
+    多字名照旧子串认。单字名逐个位置看：前一个字是常见姓氏就跳过
+    这个位置（是更长人名的子串），其余位置（句首、标点后、动词后
+    等）出现一次就算认到了。
+    """
+    if len(name) > 1:
+        return name in text
+    start = 0
+    while True:
+        index = text.find(name, start)
+        if index < 0:
+            return False
+        if index == 0 or text[index - 1] not in _COMMON_SURNAMES:
+            return True
+        start = index + 1
 
 # 实体名归一化表：同一个东西叫法不同算一个节点。
 # BOOS 说了新的叫法就往里加（key 是原话里的叫法，value 是节点名）。
@@ -145,10 +212,11 @@ def extract_entities_free(text):
         seen.add(normalized)
         found.append((normalized, kind))
 
-    # 人：联系人名单子串认；别名也认（“我妈”就是妈妈——别名表
-    # 里值是联系人的那些，键出现在原话里就算认到了）。
+    # 人：联系人名单认；单字名过 _contact_mentioned 的边界关（D4），
+    # 多字名子串认。别名也认（“我妈”就是妈妈——别名表里值是联系人
+    # 的那些，键出现在原话里就算认到了）。
     for name in CONTACT_NAMES:
-        if name in text:
+        if _contact_mentioned(text, name):
             _add(name, ENTITY_KIND_PERSON)
     for alias, canonical in ENTITY_ALIASES.items():
         if canonical in CONTACT_NAMES and alias in text:
@@ -160,8 +228,9 @@ def extract_entities_free(text):
     for name in FUND_NAMES:
         if name in text:
             _add(name, ENTITY_KIND_FUND)
-    for code in _FUND_CODE_RE.findall(text):
-        _add(code, ENTITY_KIND_FUND)
+    for match in _FUND_CODE_RE.finditer(text):
+        if _is_fund_code(text, match):
+            _add(match.group(0), ENTITY_KIND_FUND)
     # 东西：具体食物、饮品。
     for word in THING_WORDS:
         if word in text:
