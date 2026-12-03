@@ -24,9 +24,13 @@ Agent-Reach（Panniantong/Agent-Reach）是给 AI Agent 上网用的脚手架：
 ## 笔记本侧安装（沙盒/真机测试时做）
 
 ```
-pip install agent-reach
-agent-reach install --env=auto
+pip install git+https://github.com/Panniantong/Agent-Reach
 ```
+
+注意：PyPI 上的 `agent-reach` 是同名异物（别人的项目），
+不许装错；装完正版后再装齐 yt-dlp（PyPI 官方）、gh
+（GitHub CLI 官方 MSI／winget）、bili-cli（public-clis
+GitHub 仓库 pip 直装）。
 
 装完在十二里调 `reach_doctor`，应能看到 yt-dlp / gh / bili 都在。
 注意：Bilibili 封服务器 IP，这套东西只能在笔记本（家里网络）跑，
@@ -42,7 +46,9 @@ agent-reach install --env=auto
    - bilibili_search「Muse 更新」、bilibili_hot 出列表。
 3. **bili-cli 输出格式以这次实测为准**：`_bilibili_items` 现在是防御
    解析（JSON 就结构化、不是就回原文）。实测拿到真实输出后，把解析
-   收紧再补一条真实样本测试。
+   收紧再补一条真实样本测试。（2026-12-03 已实测收紧：bili-cli
+   0.6.2 须带 `--json`，信封与字段口径见 `tools/reach_tool.py`
+   的 `_bilibili_items`／`_bilibili_result` 与定向测试夹具。）
 
 ## 第二期（等 BOOS 拍板）
 

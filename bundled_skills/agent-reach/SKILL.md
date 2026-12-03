@@ -16,7 +16,8 @@ allowed-tools: reach_doctor youtube_search youtube_video github_search github_re
 第一次用、或任何一个上网工具报错说没装，先调 `reach_doctor`：
 - 它会报 yt-dlp / gh / bili-cli 装没装，并带回 `agent-reach doctor` 的结论；
 - 一个都没装时，别硬试别的工具——告诉 BOOS 先在笔记本上装：
-  `pip install agent-reach`，再 `agent-reach install --env=auto`。
+  `pip install git+https://github.com/Panniantong/Agent-Reach`
+  （PyPI 上的同名包是别人的项目，不许装错），再装齐 yt-dlp / gh / bili-cli。
 
 ## 查什么用什么
 

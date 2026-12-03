@@ -21,16 +21,22 @@
 #     （yt-dlp；字幕优先人工字幕，其次自动字幕，中英优先）；
 #   - github_search / github_repo：仓库搜索与仓库详情（gh）；
 #   - bilibili_search / bilibili_hot：搜索与热门（bili-cli；
-#     它的输出格式以笔记本实测为准，解析做防御——是 JSON 就
-#     结构化，不是就回原文截断，实测后再收紧）。
+#     2026-12-03 笔记本实测 bili-cli 0.6.2 后已按真实契约
+#     收紧：调用带 --json（search 还要 --type video——默认
+#     搜的是用户；hot 没有 --limit、条数用 -n），按其信封
+#     结构解析；认不出的形状仍回原文截断，绝不编数据）。
 # 第二期（不在本版）：小红书、Twitter、Reddit——要 cookie 或
 #   MCP 服务（mcporter），涉及账号凭据，等 BOOS 单独拍板再接。
 #
 # 笔记本侧前置（部署/测试时做，见 docs/agent-reach.md）：
-#   pip install agent-reach && agent-reach install --env=auto
-#   然后 reach_doctor 应能看到 yt-dlp / gh / bili 都在。
+#   从 GitHub 装正版 Agent-Reach（PyPI 上的 agent-reach 是
+#   同名异物，不许装）：pip install
+#   git+https://github.com/Panniantong/Agent-Reach
+#   再装齐 yt-dlp / gh / bili-cli，然后 reach_doctor 应能
+#   看到都在。
 
 import json
+import locale
 import re
 import shutil
 import subprocess
@@ -52,20 +58,22 @@ _REGISTERED = False
 
 # ---------- 上游 CLI 执行 ----------
 
-def _run_cli(argv, timeout=60):
+def _run_cli(argv, timeout=60, encoding="utf-8"):
     """跑一条上游 CLI，返回 stdout 文本。失败抛 ToolError，
-    原因说清（没装/超时/非零退出都分开说）。绝不走 shell。"""
+    原因说清（没装/超时/非零退出都分开说）。绝不走 shell。
+    encoding 默认 UTF-8；bili-cli 在中文 Windows 上按系统
+    代码页输出，调它时传 _bili_encoding()，不然中文全是乱码。"""
     exe = argv[0]
     if shutil.which(exe) is None:
         raise ToolError(
-            f"没装 {exe}：先在笔记本上装 Agent-Reach"
-            "（pip install agent-reach，再 agent-reach install --env=auto），"
-            "然后用 reach_doctor 体检。"
+            f"没装 {exe}：先在笔记本上从 GitHub 装 Agent-Reach"
+            "（pip install git+https://github.com/Panniantong/Agent-Reach），"
+            "再装齐 yt-dlp / gh / bili-cli，然后用 reach_doctor 体检。"
         )
     try:
         proc = subprocess.run(
             argv, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=timeout,
+            encoding=encoding, errors="replace", timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         raise ToolError(f"{exe} 跑了 {timeout} 秒没回来，这次没拿到结果。")
@@ -113,8 +121,9 @@ def _doctor(args):
             "ok": False,
             "data": data,
             "error": (
-                "上游工具一个都没装：先在笔记本上 pip install agent-reach，"
-                "再 agent-reach install --env=auto，然后重新体检。"
+                "上游工具一个都没装：先在笔记本上从 GitHub 装 Agent-Reach"
+                "（pip install git+https://github.com/Panniantong/Agent-Reach），"
+                "再装齐 yt-dlp / gh / bili-cli，然后重新体检。"
             ),
         }
     data["available"] = available
@@ -312,10 +321,62 @@ def _github_repo(args):
 
 # ---------- Bilibili（bili-cli） ----------
 
+def _bili_encoding():
+    """bili-cli 的输出编码：它跟随所在系统的代码页（中文
+    Windows 是 GBK），用 locale 的首选编码解；UTF-8 环境下
+    拿到的就是 UTF-8，不受影响。"""
+    return locale.getpreferredencoding(False) or "utf-8"
+
+
+def _bilibili_result(item):
+    """把一条 bili-cli 条目规范成工具的结果字段（真实样本
+    口径）：search 条目是 title/bvid/author/play、无 url；
+    hot 条目是 title/bvid/url/owner{name}/stats{view}。
+    url 缺失时用 bvid 拼出视频页地址（B 站固定格式）。"""
+    bvid = item.get("bvid") or item.get("bv_id") or ""
+    if not bvid:
+        iid = item.get("id")
+        if isinstance(iid, str) and iid.startswith("BV"):
+            bvid = iid
+    url = item.get("url") or item.get("arcurl") or ""
+    if not url and bvid:
+        url = f"https://www.bilibili.com/video/{bvid}"
+    author = item.get("author")
+    if not isinstance(author, str) or not author:
+        owner = item.get("owner")
+        if isinstance(owner, str):
+            author = owner
+        elif isinstance(owner, dict):
+            author = owner.get("name") or owner.get("uname") or ""
+        else:
+            author = ""
+    play = item.get("play")
+    if play is None:
+        play = item.get("view_count")
+    if play is None:
+        stats = item.get("stats")
+        if isinstance(stats, dict):
+            play = stats.get("view")
+    return {
+        "title": item.get("title") or "",
+        "bvid": bvid,
+        "url": url,
+        "author": author,
+        "play_count": play,
+    }
+
+
 def _bilibili_items(text):
     """bili-cli 输出解析（防御式）：整体是 JSON 就按常见字段
-    结构化，不是 JSON 就把原文截断回给模型——格式以笔记本
-    实测为准，实测后在这里收紧，不许在这里猜字段编数据。
+    结构化，不是 JSON 就把原文截断回给模型。
+
+    2026-12-03 笔记本实测 bili-cli 0.6.2 的 --json 输出后
+    收紧（真实样本见定向测试夹具）：信封恒为
+    {"ok": true, "schema_version": "1", "data": ...}——
+    search 的 data 是条目列表，hot 的 data 是
+    {"items": [...], "page": n, "count": n}；条目字段见
+    _bilibili_result。信封之外的旧形状（裸列表、顶层
+    data/items/results 列表）继续兼容。
 
     认不出的形状一律回原文，绝不误报空结果：
     - 标量 JSON（null/数字/字符串/布尔）不是条目，回原文；
@@ -344,6 +405,14 @@ def _bilibili_items(text):
             if isinstance(candidate, list):
                 items = candidate
                 break
+            if isinstance(candidate, dict):
+                # hot 的信封：data 是 {"items": [...], ...}。
+                # 只认 items 这一个键——data.result / data.list
+                # 这类形状仍算认不出，回原文（定向测试锁死）。
+                nested = candidate.get("items")
+                if isinstance(nested, list):
+                    items = nested
+                    break
         if items is None:
             return {"raw_text": text.strip()[:4000]}
     else:
@@ -352,13 +421,7 @@ def _bilibili_items(text):
     for item in items:
         if not isinstance(item, dict):
             continue
-        results.append({
-            "title": item.get("title") or "",
-            "bvid": item.get("bvid") or item.get("bv_id") or "",
-            "url": item.get("url") or item.get("arcurl") or "",
-            "author": item.get("author") or item.get("owner") or "",
-            "play_count": item.get("play") or item.get("view_count"),
-        })
+        results.append(_bilibili_result(item))
     if items and not results:
         return {"raw_text": text.strip()[:4000]}
     return {"results": results}
@@ -381,7 +444,12 @@ def _bilibili_search(args):
         return {"ok": False, "data": None,
                 "error": "搜索词不能以 - 开头（会被上游当成命令选项）。"}
     try:
-        text = _run_cli(["bili", "search", query], timeout=60)
+        # bili-cli 实测口径：默认搜的是用户，必须 --type video；
+        # --json 才有稳定结构（默认输出是 YAML）。
+        text = _run_cli(
+            ["bili", "search", "--type", "video", "--json", query],
+            timeout=60, encoding=_bili_encoding(),
+        )
     except ToolError as exc:
         return _fail(exc)
     data = _bilibili_data(text)
@@ -392,7 +460,11 @@ def _bilibili_search(args):
 def _bilibili_hot(args):
     limit = args.get("limit") or 10
     try:
-        text = _run_cli(["bili", "hot", "--limit", str(limit)], timeout=60)
+        # bili-cli 实测口径：hot 没有 --limit 选项，条数用 -n。
+        text = _run_cli(
+            ["bili", "hot", "--json", "-n", str(limit)],
+            timeout=60, encoding=_bili_encoding(),
+        )
     except ToolError as exc:
         return _fail(exc)
     data = _bilibili_data(text)
