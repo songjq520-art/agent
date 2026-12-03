@@ -157,6 +157,18 @@ class MCPServer:
     def serve_stdio(self, stdin=None, stdout=None):
         stdin = stdin or sys.stdin
         stdout = stdout or sys.stdout
+        # stdio 协议口径是 UTF-8：Windows 默认按区域代码页（中文
+        # 系统是 GBK）编解码，工具描述里只要有 GBK 装不下的字符
+        # （如 U+2212），写应答就会 UnicodeEncodeError 把服务带
+        # 崩（2026-12-03 笔记本真实小测实测）。真流能重配就重配
+        # 成 UTF-8；测试注入的假流没有 reconfigure，自动跳过。
+        for stream in (stdin, stdout):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                try:
+                    reconfigure(encoding="utf-8")
+                except Exception:  # noqa: BLE001 - 重配失败不许带崩服务
+                    pass
         for line in stdin:
             line = line.strip()
             if not line:

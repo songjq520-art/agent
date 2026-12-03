@@ -1076,3 +1076,49 @@ def test_registry_snapshot_pins_tool_version(gateway):
         assert [d["function"]["description"] for d in live_defs if d["function"]["name"] == name] == ["new"]
     finally:
         unregister_tools(src)
+
+
+def test_mcp_server_stdio_survives_gbk_stdio_encoding():
+    """回归（2026-12-03 笔记本真实小测抓到的）：Windows 中文系统
+    stdio 默认 GBK，工具描述里的 U+2212 等字符让 serve_stdio 写
+    应答时 UnicodeEncodeError 把服务带崩。用 PYTHONIOENCODING=gbk
+    在任何平台复现该环境：修复后服务把 stdio 重配成 UTF-8，
+    initialize 与 tools/list 必须正常回、进程不许崩。"""
+    import os
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parent.parent
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "gbk"
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "tools.mcp.server"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, cwd=repo_root, env=env,
+    )
+    try:
+        proc.stdin.write(
+            b'{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}\n'
+        )
+        proc.stdin.write(
+            b'{"jsonrpc": "2.0", "method": "notifications/initialized"}\n'
+        )
+        proc.stdin.write(
+            b'{"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}\n'
+        )
+        proc.stdin.flush()
+        init_line = proc.stdout.readline()
+        list_line = proc.stdout.readline()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    err = proc.stderr.read().decode("utf-8", "replace")
+    assert "UnicodeEncodeError" not in err
+    init = json.loads(init_line.decode("utf-8"))
+    assert init["id"] == 1
+    listed = json.loads(list_line.decode("utf-8"))
+    names = [t["name"] for t in listed["result"]["tools"]]
+    assert "calculate" in names and "search" in names
