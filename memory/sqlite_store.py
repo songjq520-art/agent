@@ -39,6 +39,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from memory import core_cap as _core_cap
+from memory import derivation as _derivation
 from memory import auth_guard as _auth_guard
 from memory import session_auth as _session_auth
 from memory import intake_gate as _intake
@@ -599,6 +600,9 @@ class SQLiteStore:
         # 是账本状态快照（load_ledger_state 用），不是图。
         self._graph_cache = None
         self._graph_stamp = None
+        # 隔离集合缓存（坏种子根治）：按账本指纹失效，口径同图缓存。
+        self._quarantine_cache = None
+        self._quarantine_stamp = None
         self.budget_tracker = budget_tracker
         # 语义判官对象（2026-11-22 混合法）：测试注入 mock 用；
         # None 时每次判断按 config.py 的 SEMANTIC_JUDGE 解析（默认 DeepSeek flash）。
@@ -821,9 +825,7 @@ class SQLiteStore:
 
     def _ledger_append_add(self, text, metadata):
         """先写账本 add 事件（写失败就抛，索引那步也别写）。"""
-        return _ledger.append_event(
-            self.ledger_path,
-            {
+        event = {
                 "type": _ledger.LEDGER_EVENT_ADD,
                 "key": _ledger.ledger_event_key(text, metadata.get("created_at")),
                 "text": text,
@@ -870,7 +872,15 @@ class SQLiteStore:
                         "persona_shell_sha256"
                     ),
                 },
-            },
+        }
+        # 派生来源（坏种子根治）：metadata 带了 derived_from 列表才
+        # 写进事件顶层——根节点是空列表（记了、是根），没带这个
+        # 字段的老路径不写（折叠时是 None，清单按「老数据」明标）。
+        if isinstance(metadata.get("derived_from"), list):
+            event["derived_from"] = metadata["derived_from"]
+        return _ledger.append_event(
+            self.ledger_path,
+            event,
             lock=self._ledger_lock,
         )
 
@@ -882,6 +892,247 @@ class SQLiteStore:
             return {"by_id": {}, "adds": [], "relations": [],
                     "key_states": {}, "id_to_key": {}, "inferences": {},
                     "seq_max": 0, "snapshot_seq": None}
+
+    # ---------- 坏种子根治：隔离与清理流水线（2026-12-03） ----------
+    # 六步：标记（quarantine_memory）→ 影响面清单（cleanup_impact）
+    # → BOOS 确认（execute_cleanup 的 confirmation 门，没有显式确认
+    # 不许执行）→ 批量作废（execute_cleanup）→ 投影重建 → 复验报告。
+    # 钉死/受保护条目永不进批量执行：单列、逐条挂待问等 BOOS 点头。
+
+    def quarantine_memory(self, key, reason="", actor="", batch=None):
+        """给一条记忆写隔离事件（可逆停用，不是删除）。
+
+        隔离一落账，这条记忆立即从检索/回锚/浮现/整理员输入里消失
+        （_all_live_memories 按账本状态排除），且以它为父的新派生
+        写入会被传播闸拦下。恢复走 release_memory。
+        """
+        event = {
+            "type": _ledger.LEDGER_EVENT_QUARANTINE,
+            "key": key,
+            "memory_id": key,
+            "reason": reason or "",
+            "actor": actor or "",
+        }
+        if batch:
+            event["batch"] = batch
+        return _ledger.append_event(
+            self.ledger_path, event, lock=self._ledger_lock
+        )
+
+    def release_memory(self, key, reason="", actor=""):
+        """解除隔离：写 release 事件，恢复到隔离前的状态。"""
+        event = {
+            "type": _ledger.LEDGER_EVENT_RELEASE,
+            "key": key,
+            "memory_id": key,
+            "reason": reason or "",
+            "actor": actor or "",
+        }
+        return _ledger.append_event(
+            self.ledger_path, event, lock=self._ledger_lock
+        )
+
+    def _skill_records(self):
+        """当前技能注册表记录（派生索引并技能边用）；读不到按空算。"""
+        try:
+            from memory.skills import SkillRegistry
+
+            return SkillRegistry(self.memory_dir).list_skills()
+        except Exception:
+            logger.warning("读技能注册表失败：派生索引不并技能边。", exc_info=True)
+            return []
+
+    def derivation_index(self):
+        """按当前账本现算派生索引（投影，随算随弃，不落盘）。"""
+        events, _info = _ledger.read_events(self.ledger_path)
+        return _derivation.build_index(
+            events,
+            state=self.ledger_state(),
+            skill_records=self._skill_records(),
+        )
+
+    def cleanup_impact(self, root_key):
+        """步 2：生成影响面清单（只生成、不执行）。"""
+        return _derivation.impact_list(
+            self.derivation_index(), self.ledger_state(), root_key
+        )
+
+    def audit_priority(self, limit=20):
+        """审计优先名单（环 2/4）：按下行扇出加权，越重要越靠前。"""
+        return _derivation.audit_priority_list(
+            self.derivation_index(), self.ledger_state(), limit=limit
+        )
+
+    def queue_audit_priority_questions(self, limit=5):
+        """审计名单双呈报的待问一路：把最该看的几条攒成待问问题。
+
+        只攒有下游、或是钉死/受保护的条目（没下游的普通记忆不打扰
+        BOOS）；月度体检报告那一路在 self_check 报告里（audit_priority
+        字段）。返回攒下的问题 id 列表（已有未答的同条问题不重复攒）。
+        """
+        question_ids = []
+        for entry in self.audit_priority(limit=limit):
+            if entry["fanout"] < 1 and "钉死/受保护" not in entry["reasons"]:
+                continue
+            question = self.pending_questions.add(
+                "audit_priority",
+                f"审计优先名单请你抽空看一眼这条：{entry['text']}",
+                ["没问题", "这条有问题"],
+                "审计优先名单（按下游扇出加权）："
+                + "、".join(entry["reasons"])
+                + "。错了伤得最重的那批，先给你看。",
+                memory_id=entry["key"],
+                extra={"fanout": entry["fanout"], "score": entry["score"]},
+            )
+            if question:
+                question_ids.append(question.get("id"))
+        return question_ids
+
+    def execute_cleanup(self, root_key, confirmation, actor=""):
+        """步 4–6：按确认单批量作废 + 投影重建 + 复验报告。
+
+        confirmation 必须是 {"confirmed": True, "exclude_keys": [...]}：
+        没有显式确认（confirmed 不为 True）一律拒绝执行——批量步不许
+        在“没人点头”时自己跑。钉死/受保护的下游单列 pinned_pending，
+        逐条挂待问，永不批量碰。处置全程只追加账本事件：
+          - 记忆 → quarantine 事件（batch=根 key）；
+          - 技能 → 走技能既有状态机 eliminate（reason=taint:<根>）；
+          - 图谱边 → graph_edge 作废事件（reason 同上）。
+        """
+        if not isinstance(confirmation, dict) or confirmation.get(
+            "confirmed"
+        ) is not True:
+            return {
+                "ok": False,
+                "reason": "not_confirmed",
+                "detail": "没有显式人工确认，批量清理不执行。",
+            }
+        exclude = set(confirmation.get("exclude_keys") or [])
+        impact = self.cleanup_impact(root_key)
+        events_before, _ = _ledger.read_events(self.ledger_path)
+        pinned_pending = []
+        excluded = []
+        quarantined = []
+        # 根自己还没隔离的（步 1 漏做），在这里一并隔离——清理的
+        # 前提就是根已停用，不许留一颗还活着的种子带着整批处置。
+        _root_state = (
+            (self.ledger_state() or {}).get("key_states") or {}
+        ).get(root_key)
+        if _root_state != _ledger.LEDGER_STATE_QUARANTINED:
+            self.quarantine_memory(
+                root_key,
+                reason=f"taint:{root_key}",
+                actor=actor or "",
+                batch=root_key,
+            )
+            quarantined.append(root_key)
+        for entry in impact["memories"]:
+            key = entry["key"]
+            if entry.get("protection_tier") in ("pinned", "temp_pinned"):
+                pinned_pending.append(key)
+                self.pending_questions.add(
+                    "taint_pinned_review",
+                    f"坏种子清理碰到钉死/受保护条目，请你单独定：{entry['text']}",
+                    ["保留", "也隔离"],
+                    f"根种子 {root_key} 的下游里有受保护条目——按规矩"
+                    "永不批量处置，逐条等你点头。",
+                    memory_id=key,
+                    extra={"root_key": root_key, "path": entry.get("path")},
+                )
+                continue
+            if key in exclude:
+                excluded.append(key)
+                continue
+            self.quarantine_memory(
+                key,
+                reason=f"taint:{root_key}",
+                actor=actor or "",
+                batch=root_key,
+            )
+            quarantined.append(key)
+        skills_eliminated = []
+        if impact["skills"]:
+            from memory.skills import SkillRegistry
+
+            registry = SkillRegistry(self.memory_dir)
+            for skill in impact["skills"]:
+                registry.eliminate(
+                    skill["skill_id"], reason=f"taint:{root_key}"
+                )
+                skills_eliminated.append(skill["skill_id"])
+        edges_voided = []
+        for edge in impact["graph_edges"]:
+            if (edge.get("kind") or "") == _graph_mod.EDGE_SYNONYM:
+                result = self.void_graph_edge(
+                    _graph_mod.EDGE_SYNONYM,
+                    name_a=edge.get("entity_a"),
+                    name_b=edge.get("entity_b"),
+                    reason=f"taint:{root_key}",
+                )
+            else:
+                result = self.void_graph_edge(
+                    edge.get("kind") or "",
+                    from_key=edge.get("from_key"),
+                    to_key=edge.get("to_key"),
+                    reason=f"taint:{root_key}",
+                )
+            if (result or {}).get("ok"):
+                edges_voided.append(edge)
+        # 步 5：投影重建（SQLite 按账本对账重建 + 图缓存失效重算）。
+        rebuild = self.reconcile_ledger_index()
+        self._graph_cache = None
+        self._graph_stamp = None
+        # 步 6：复验——处置的记忆必须全部处于隔离态。
+        state_after = self.ledger_state()
+        key_states_after = (state_after or {}).get("key_states") or {}
+        not_quarantined = [
+            k
+            for k in quarantined
+            if key_states_after.get(k) != _ledger.LEDGER_STATE_QUARANTINED
+        ]
+        events_after, _ = _ledger.read_events(self.ledger_path)
+        return {
+            "ok": not not_quarantined,
+            "root": root_key,
+            "quarantined": quarantined,
+            "skills_eliminated": skills_eliminated,
+            "graph_edges_voided": len(edges_voided),
+            "pinned_pending": pinned_pending,
+            "excluded": excluded,
+            "events_added": len(events_after) - len(events_before),
+            "disposed_total": len(quarantined)
+            + len(skills_eliminated)
+            + len(edges_voided),
+            "not_quarantined": not_quarantined,
+            "rebuild": rebuild,
+            "scope_note": impact.get("scope_note"),
+        }
+
+    def release_cleanup_batch(self, root_key, actor=""):
+        """反悔通道：把一整批清理（根 + batch=根 的隔离）全部 release。
+
+        只恢复当前仍处于隔离态的条目；技能的淘汰与图谱边的作废不在
+        此列（各自有 restore / 重新建边的既有通道，不在这里冒充）。
+        """
+        events, _info = _ledger.read_events(self.ledger_path)
+        state = self.ledger_state()
+        key_states = (state or {}).get("key_states") or {}
+        batch_keys = {
+            ev.get("key")
+            for ev in events
+            if ev.get("type") == _ledger.LEDGER_EVENT_QUARANTINE
+            and ev.get("batch") == root_key
+            and ev.get("key")
+        }
+        batch_keys.add(root_key)
+        released = []
+        for key in sorted(batch_keys):
+            if key_states.get(key) == _ledger.LEDGER_STATE_QUARANTINED:
+                self.release_memory(
+                    key, reason=f"release_batch:{root_key}", actor=actor or ""
+                )
+                released.append(key)
+        return {"ok": True, "root": root_key, "released": released}
 
     # ---------- 图谱二期：图投影与边维护 ----------
 
@@ -2409,6 +2660,77 @@ class SQLiteStore:
                 _judged, _verdict, _trig = self._judge_preference_supersede(text)
                 if _judged is not None:
                     to_supersede.append(_judged)
+            # 坏种子根治两道闸（2026-12-03）：带派生来源、或显式要
+            # 进受保护档的写入，先过闸再落行。
+            # 闸一（环 3 传播闸）：父记忆处于隔离中 → 拒绝写入并挂
+            # 待问——隔离一标记，传播当场断。
+            # 闸二（环 1 进核心硬校验）：依据链断头（父 key 在账本
+            # 里不存在）、或显式进受保护档却拿不出依据指针 → 不放
+            # 行、挂待问，只加校验、不改判官口径。
+            # 两道闸都不拦无派生来源的老调用（BOOS 亲口根陈述等）。
+            _derived_from = _derivation.normalize_derived_from(
+                kwargs.get("derived_from")
+            )
+            if _derived_from or kwargs.get("protection_tier"):
+                _gate_state = self.ledger_state()
+                _key_states = (_gate_state or {}).get("key_states") or {}
+                _quarantined_parents = [
+                    p["key"] for p in _derived_from
+                    if _key_states.get(p["key"])
+                    == _ledger.LEDGER_STATE_QUARANTINED
+                ]
+                if _quarantined_parents:
+                    _q = self.pending_questions.add(
+                        "derivation_blocked",
+                        f"有一条新记忆想以已隔离的记忆为依据：{text}",
+                        ["先放着", "我确认没问题"],
+                        "父记忆正被隔离待查（坏种子根治的传播闸）："
+                        "以它为依据的新派生先拦下，等 BOOS 裁。",
+                        turn_id=turn_id,
+                        extra={
+                            "derived_from": _derived_from,
+                            "quarantined_parents": _quarantined_parents,
+                        },
+                    )
+                    return {
+                        "event": "DERIVATION_BLOCKED",
+                        "memory": text,
+                        "reason": "父记忆处于隔离中，派生写入被拦下。",
+                        "question_id": (_q or {}).get("id"),
+                    }
+                _known_keys = {
+                    rec.get("key")
+                    for rec in (_gate_state or {}).get("adds") or []
+                    if rec.get("key")
+                }
+                _ok, _reasons = _derivation.check_core_admission(
+                    {
+                        "source": "unconfirmed" if _auth_reason else source,
+                        "user_confirmed": user_confirmed,
+                        "slot": slot,
+                        "protection_tier":
+                            _core_cap.normalize_protection_tier(
+                                {"protection_tier": kwargs.get("protection_tier")}
+                            ),
+                    },
+                    _derived_from,
+                    _known_keys,
+                )
+                if not _ok:
+                    _q = self.pending_questions.add(
+                        "core_admission",
+                        f"有一条记忆想进核心但依据链不完整：{text}",
+                        ["先放着", "我来说明依据"],
+                        "；".join(_reasons),
+                        turn_id=turn_id,
+                        extra={"derived_from": _derived_from},
+                    )
+                    return {
+                        "event": "CORE_ADMISSION_HELD",
+                        "memory": text,
+                        "reason": "；".join(_reasons),
+                        "question_id": (_q or {}).get("id"),
+                    }
             metadata = {
                 # 授权硬判命中时来源只许落 unconfirmed（provenance
                 # 规整后即最低可信档）；声称的原来源记 claimed_source。
@@ -2433,6 +2755,9 @@ class SQLiteStore:
                 "protection_tier": _core_cap.normalize_protection_tier(
                     {"protection_tier": kwargs.get("protection_tier")}
                 ),
+                # 派生来源（坏种子根治）：透传给账本 add 事件，
+                # 见 _ledger_append_add 的 derived_from 字段。
+                "derived_from": _derived_from,
                 "core_drawer": _core_cap.normalize_core_drawer(
                     {"core_drawer": kwargs.get("core_drawer")}
                 ),
@@ -6668,6 +6993,32 @@ class SQLiteStore:
 
     # ---------- 读 ----------
 
+    def _quarantined_keys(self):
+        """当前被隔离的记忆 key 集合（账本折叠态为准，指纹缓存）。
+
+        隔离是账本状态、不是 SQLite 行标记：行还躺在库里，排除靠
+        这里按账本现算——账本是真相，投影（行）不许冒充状态。
+        """
+        stamp = self._ledger_stamp()
+        if (
+            self._quarantine_cache is not None
+            and stamp == self._quarantine_stamp
+        ):
+            return self._quarantine_cache
+        try:
+            state = self.ledger_state()
+            keys = {
+                k
+                for k, s in ((state or {}).get("key_states") or {}).items()
+                if s == _ledger.LEDGER_STATE_QUARANTINED
+            }
+        except Exception:
+            logger.warning("读隔离状态失败：本次按无隔离处理。", exc_info=True)
+            keys = set()
+        self._quarantine_cache = keys
+        self._quarantine_stamp = self._ledger_stamp()
+        return keys
+
     def _all_live_memories(self):
         with self._lock:
             rows = self._conn.execute(
@@ -6686,6 +7037,13 @@ class SQLiteStore:
                     "decay_kind": r[8], "importance": r[9],
                     "event_date": r[10], "embedding": r[11],
                 })
+            # 隔离排除（坏种子根治）：被隔离的记忆立即从一切活行
+            # 消费方（检索、回锚注入、旧记忆浮现、整理员输入、技能
+            # 结晶输入）消失——与 deleted 的排除口径一致，但它是
+            # 可逆停用、不是删除（账本 quarantine/release 事件说了算）。
+            quarantined = self._quarantined_keys()
+            if quarantined:
+                out = [m for m in out if m["id"] not in quarantined]
             return out
 
     def get_all(self, include_sensitive=False):
