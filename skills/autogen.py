@@ -35,9 +35,15 @@
 #   - 考题不过不进队列；没有考题（提炼不出预设题）只留草稿。
 #   - 提炼器与考题执行器都是注入的：提炼器签名
 #     distiller(signal) -> DraftSpec，执行器签名与 evals 相同。
-#     默认提炼器是确定性模板（不调模型、零花费）；以后接判官/
-#     模型通路时在外面包一层同形状的可调用对象传进来，模型
+#     默认提炼器是确定性模板（不调模型、零花费）；模型
 #     记账走那条通路自己的账（既有口径），本模块不记模型账。
+#   - 生产考题执行器已接（2026-12-03）：skills/exam_executor
+#     ——DeepSeek 满血当考官、flash 兜底、本地检查器判分，走
+#     整理路由的通路与记账。执行器带 outage_reason /
+#     consume_outage 时：考官不可用（没 Key/被叫停/中途断线）
+#     草稿保持待考、本轮成绩作废，绝不降级放行；执行器没配
+#     时落区待考的存量草稿，由 examine_pending_drafts 补考
+#     （工具流程类按步骤合成固定考题，合成不出不许假考）。
 
 from __future__ import annotations
 
@@ -50,11 +56,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from skills import evals as _evals
+from skills import exam_executor as _exam_executor
 from skills.registry import SkillRegistry
 from skills.safety_shell import ProtectedSkillError, SkillSafetyShell
 from skills.skill_format import SkillFormatError, parse_skill_md
 
 ACTOR = "skill-autogen"
+EXAM_ACTOR = "skill-exam-executor"
 QUEUE_FILENAME = "autogen_queue.json"
 EVAL_ARCHIVE_DIRNAME = "eval_archive"
 
@@ -317,6 +325,24 @@ def _render_skill_md(spec: DraftSpec, signal: ExperienceSignal) -> str:
     return "\n".join(lines)
 
 
+def _executor_outage(executor, *, consume=False) -> str:
+    """问执行器「考官不可用」的原因，没有返回空串。
+
+    执行器是注入的任意可调用对象：带 outage_reason() 的（生产
+    模型考官）才答得上来，普通函数执行器（测试替身等）没有这
+    个方法，按可用处理。consume=True 时问的是 consume_outage()
+    （本轮中途断线标记，取走即清零，见 exam_executor）。
+    """
+    method_name = "consume_outage" if consume else "outage_reason"
+    method = getattr(executor, method_name, None)
+    if not callable(method):
+        return ""
+    try:
+        return str(method() or "")
+    except Exception:  # noqa: BLE001 - 可用性问询本身不许把生成链带崩
+        return ""
+
+
 class SkillAutogen:
     """技能生成器：管草稿区与待转正队列。
 
@@ -475,12 +501,36 @@ class SkillAutogen:
             return GenerationResult(
                 name=name, status=STATUS_DRAFT, reason=record["reason"]
             )
+        # 考官不可用（没 Key/被叫停）：不开考，草稿保持待考——
+        # 与判官断线「排队、不降级放行」的老规矩一致。
+        outage = _executor_outage(self._exam_executor)
+        if outage:
+            record["status"] = STATUS_DRAFT
+            record["reason"] = f"考官不可用（{outage}），草稿保持待考，未跑题。"
+            records[name] = record
+            self._save_records(records)
+            return GenerationResult(
+                name=name, status=STATUS_DRAFT, reason=record["reason"]
+            )
         report = _evals.run_skill_evals(
             draft_dir,
             self._exam_executor,
             archive_dir=self._eval_archive,
             exam=exam,
         )
+        # 考官中途断线：本轮成绩作废（成绩单留档备查，但队列
+        # 记录不认），草稿保持待考，下一批再考。
+        outage = _executor_outage(self._exam_executor, consume=True)
+        if outage:
+            record["status"] = STATUS_DRAFT
+            record["reason"] = (
+                f"考官中途不可用（{outage}），本轮成绩作废，草稿保持待考。"
+            )
+            records[name] = record
+            self._save_records(records)
+            return GenerationResult(
+                name=name, status=STATUS_DRAFT, reason=record["reason"]
+            )
         exam_summary = {
             "passed": report["passed"],
             "total": report["total"],
@@ -515,6 +565,163 @@ class SkillAutogen:
     def generate_all(self, signals) -> list[GenerationResult]:
         """一批信号逐份生成，单份失败不带崩整批。"""
         return [self.generate(signal) for signal in signals]
+
+    # ---------- 存量草稿补考（考题执行器接线后给待考草稿开考） ----------
+
+    def examine_draft(self, name) -> GenerationResult:
+        """给一份从没真正考过的存量草稿补一场考试。
+
+        适用对象：状态 draft/exam_failed 且没有真实成绩单的草稿
+        （执行器没配时落区待考的、考官不可用时成绩作废的）。
+        流程与 generate 的考试段同口径：没执行器/考官不可用 →
+        保持待考；没考题文件 → 工具流程类按步骤合成固定考题、
+        经安全壳受控落盘（合成不出就不许假考、保持待考）；
+        跑题判分存档 → 全过且转正复核过才进待转正队列，人工
+        点头环节一字不动。
+        """
+        records = self._load_records()
+        record = records.get(name)
+        if record is None:
+            return GenerationResult(
+                name=name, status="rejected",
+                reason=f"没有这份草稿的生成记录：{name!r}",
+            )
+        status = record.get("status")
+        if status not in (STATUS_DRAFT, STATUS_EXAM_FAILED):
+            return GenerationResult(
+                name=name, status=status or "unknown",
+                reason=f"当前状态 {status}，不在待考之列，不重复考。",
+            )
+        if record.get("exam") is not None:
+            return GenerationResult(
+                name=name, status=status,
+                reason="已有真实成绩单，不重复考（内容变了走再生成路径）。",
+                exam=record["exam"],
+            )
+        draft_dir = self.drafts_root / name
+        if not (draft_dir / "SKILL.md").is_file():
+            return GenerationResult(
+                name=name, status=STATUS_DRAFT,
+                reason=f"草稿目录里没有 SKILL.md：{draft_dir}",
+            )
+        if self._exam_executor is None:
+            return GenerationResult(
+                name=name, status=STATUS_DRAFT,
+                reason="未配置考题执行器，草稿保持待考。",
+            )
+        outage = _executor_outage(self._exam_executor)
+        if outage:
+            return GenerationResult(
+                name=name, status=STATUS_DRAFT,
+                reason=f"考官不可用（{outage}），草稿保持待考，未跑题。",
+            )
+        # 没考题文件：工具流程类按步骤合成固定考题，经安全壳
+        # 落盘（快照/审计/通知齐全）；合成不出就不许假考。
+        if not (draft_dir / "evals.json").is_file():
+            skill_text = (draft_dir / "SKILL.md").read_text(encoding="utf-8")
+            exam = _exam_executor.synthesize_tool_exam(skill_text, name)
+            if exam is None:
+                self._update_record(
+                    records, name,
+                    reason=(
+                        "提炼不出预设考题（步骤里解析不出工具调用），"
+                        "不许假考，草稿保持待考。"
+                    ),
+                )
+                return GenerationResult(
+                    name=name, status=STATUS_DRAFT,
+                    reason=records[name]["reason"],
+                )
+            try:
+                self._shell.apply_change(
+                    name,
+                    {"evals.json": json.dumps(
+                        exam, ensure_ascii=False, indent=2)},
+                    actor=EXAM_ACTOR,
+                    reason="考题执行器接线：按技能步骤合成固定考题",
+                )
+            except Exception as exc:  # noqa: BLE001 - 落盘失败保持待考、如实报
+                return GenerationResult(
+                    name=name, status=STATUS_DRAFT,
+                    reason=f"考题落盘失败（{exc}），草稿保持待考。",
+                )
+        report = _evals.run_skill_evals(
+            draft_dir,
+            self._exam_executor,
+            archive_dir=self._eval_archive,
+        )
+        outage = _executor_outage(self._exam_executor, consume=True)
+        if outage:
+            self._update_record(
+                records, name,
+                reason=(
+                    f"考官中途不可用（{outage}），本轮成绩作废，"
+                    "草稿保持待考。"
+                ),
+            )
+            return GenerationResult(
+                name=name, status=STATUS_DRAFT,
+                reason=records[name]["reason"],
+            )
+        exam_summary = {
+            "passed": report["passed"],
+            "total": report["total"],
+            "all_passed": report["all_passed"],
+            "ran_at": report["ran_at"],
+        }
+        if report["all_passed"]:
+            readiness = _evals.check_promotion_readiness(
+                draft_dir, archive_dir=self._eval_archive
+            )
+            if readiness["ok"]:
+                new_status = STATUS_PENDING
+                reason = "考题全过，已进待转正队列，等人工点头。"
+            else:
+                new_status = STATUS_EXAM_FAILED
+                reason = f"考题全过但转正复核没过：{readiness['reason']}"
+        else:
+            new_status = STATUS_EXAM_FAILED
+            reason = (
+                f"考题没全过（{report['passed']}/{report['total']}），不进队列。"
+            )
+        self._update_record(
+            records, name, status=new_status, reason=reason,
+            exam=exam_summary,
+        )
+        return GenerationResult(
+            name=name, status=new_status, reason=reason, exam=exam_summary,
+        )
+
+    def examine_pending_drafts(self) -> list[GenerationResult]:
+        """给全部「从没真正考过」的存量草稿逐份补考。
+
+        只挑状态 draft/exam_failed 且没有真实成绩单（exam 为空）
+        的：真考过没过的已有成绩单，不重复烧钱重考（内容变了
+        走 generate 的再生成路径）；考官不可用时成绩作废的那批
+        成绩单不进记录（exam 仍为空），下一批自动再来。
+        """
+        records = self._load_records()
+        results = []
+        for name in sorted(records):
+            record = records[name]
+            if record.get("status") not in (STATUS_DRAFT, STATUS_EXAM_FAILED):
+                continue
+            if record.get("exam") is not None:
+                continue
+            results.append(self.examine_draft(name))
+        return results
+
+    def _update_record(self, records, name, **fields):
+        """更新一条生成记录并落盘（字段没变就不写，免得天天刷
+        updated_at 制造假变动）。"""
+        record = records[name]
+        changed = any(record.get(key) != value for key, value in fields.items())
+        if not changed:
+            return
+        record.update(fields)
+        record["updated_at"] = _now_iso()
+        records[name] = record
+        self._save_records(records)
 
     # ---------- 查询 ----------
 

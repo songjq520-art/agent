@@ -21,12 +21,18 @@
 #   - 对记忆只读：本模块只读 TaskStore（它自己的任务文件），
 #     不碰记忆账本、不碰活记忆；经历不新造文件，任务记录就是
 #     现行干活记录。
-#   - 草稿只进待转正队列，绝不自动转正：批跑只调 generate，
-#     approve/reject 是人工入口，本模块没有任何调用路径。
-#   - 考题执行器仍是注入的：生产接线默认不配（配上就得调模型，
-#     本轮不新增真实模型调用）——没执行器时草稿照常落区、状态
-#     如实记 draft 与原因，不许假考。演示/测试注入确定性执行器
-#     即可验全链（含入队）。
+#   - 草稿只进待转正队列，绝不自动转正：批跑只调 generate 与
+#     补考（examine_pending_drafts），approve/reject 是人工入口，
+#     本模块没有任何调用路径。
+#   - 考题执行器仍是注入的：生产由 web/server 注入模型考官
+#     （skills/exam_executor，DeepSeek 满血＋flash 兜底，走判官
+#     同一条模型通路记账）；没注入时草稿照常落区、状态如实记
+#     draft 与原因，不许假考。演示/测试注入确定性执行器即可验
+#     全链（含入队）。
+#   - 存量待考草稿靠补考开考：信号指纹没变的草稿不会再走
+#     generate，批跑末尾统一补考从没真正考过的（examine 为空）
+#     草稿——工具流程类由考官侧按步骤合成固定考题；真考过没过
+#     的不重复考，考官不可用时保持待考、下一批再来。
 #   - 提炼器默认仍是生成器本体的确定性模板（不调模型、零花费）。
 
 from __future__ import annotations
@@ -143,6 +149,7 @@ class AutogenBatchRunner:
     ):
         self.drafts_root = Path(drafts_root)
         self._records_provider = records_provider
+        self._exam_executor = exam_executor
         self._autogen = SkillAutogen(
             self.drafts_root,
             protected_names=protected_names,
@@ -243,11 +250,33 @@ class AutogenBatchRunner:
                 ).startswith("提炼器出错")
                 if not transient:
                     fingerprints[signal.signature] = fingerprint
+        # 补考：存量待考草稿（指纹没变、不会再走 generate 的）
+        # 里从没真正考过的，逐份开考。没配执行器时不开考（草稿
+        # 保持待考，与 generate 的诚实降级同口径）；补考整体崩
+        # 了不带崩整批，下一批再来。
+        examined = 0
+        if self._exam_executor is not None:
+            try:
+                exam_results = self._autogen.examine_pending_drafts()
+            except Exception:  # noqa: BLE001 - 补考崩不带崩整批
+                exam_results = []
+            for result in exam_results:
+                examined += 1
+                results.append(
+                    {"signature": "", "status": result.status,
+                     "name": result.name, "reason": result.reason,
+                     "via": "examine"}
+                )
+                if result.status in counts:
+                    counts[result.status] += 1
+                else:
+                    counts["rejected"] += 1
         self._save_state(state)
         return {
             "status": "ok",
             "records": len(records),
             "signals": len(signals),
+            "examined": examined,
             **counts,
             "results": results,
         }
@@ -258,7 +287,8 @@ def make_maintenance_runner(drafts_root=None, **kwargs):
 
     草稿区默认与 manage.py skills 同一处（仓库根 skill_drafts/），
     管理命令查得到批跑产物。其余参数（exam_executor 等）原样
-    透传给 AutogenBatchRunner——生产接线不传执行器（见文件头）。
+    透传给 AutogenBatchRunner——生产由 web/server 传模型考官
+    执行器（见文件头），不传就是没配考官的诚实降级。
     """
     runner = AutogenBatchRunner(
         Path(drafts_root) if drafts_root else default_drafts_root(),

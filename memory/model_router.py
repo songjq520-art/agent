@@ -247,7 +247,8 @@ class OrganizingModelRouter:
     # ---------- 对外：判断调用 ----------
 
     def judge(self, system_prompt, user_prompt, max_tokens=500,
-              purpose="organize", probe_primary=False):
+              purpose="organize", probe_primary=False,
+              accounting_purpose=None, accounting_caller=None):
         """请大模型做一次短判断（语气、自检抽查都走这里）。
 
         返回 {"text", "model", "cost_usd", "tier"}；调不通、没 provider、
@@ -258,7 +259,12 @@ class OrganizingModelRouter:
         切回主力”）；不通就用备选继续这一句。平时不传，免得每句都
         多一次探路调用。
         thinking 关掉：短判断不需要推理过程，开着白烧推理 Token。
-        超预算时照常调（只提醒、不断服务，见 _record_cost）。"""
+        超预算时照常调（只提醒、不断服务，见 _record_cost）。
+        accounting_purpose / accounting_caller：逐笔记账的用途与调用方
+        标记（见 accounting.py），不传就不往 provider 递——provider
+        按自己的默认记（日常 / deepseek.chat_messages），既有调用方
+        的账面一字不变；传了才透传，让这一笔在账本里查得出是干
+        什么的（例如技能考题执行器传 caller=skills.exam_executor）。"""
         if self._state.get("paused_by_user"):
             return None
         tier = self._state.get("tier") or TIER_PRIMARY
@@ -280,6 +286,11 @@ class OrganizingModelRouter:
             if provider is None:
                 last_error = "no provider"
                 continue
+            call_kwargs = {}
+            if accounting_purpose is not None:
+                call_kwargs["purpose"] = accounting_purpose
+            if accounting_caller is not None:
+                call_kwargs["caller"] = accounting_caller
             try:
                 result = provider.chat_messages(
                     [
@@ -289,6 +300,7 @@ class OrganizingModelRouter:
                     ledger="chat",
                     thinking="disabled",
                     max_tokens=max_tokens,
+                    **call_kwargs,
                 )
             except Exception as exc:  # noqa: BLE001 - 调不通就记失败、换备选
                 last_error = exc

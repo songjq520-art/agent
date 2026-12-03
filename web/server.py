@@ -2199,9 +2199,10 @@ class MemoryMaintenanceScheduler:
       任务记录聚簇经历信号→提炼草稿→考题→待转正队列，绝不
       自动转正）；批跑器自己管指纹去重与草稿区，这里只管节奏
       （默认 24 小时一批）与状态键。没注入就没有这项任务，
-      run_due 返回值也不多出 autogen 键。生产口径不配考题
-      执行器（配上就得调模型，本轮不新增真实模型调用），草稿
-      落区待考、状态如实记。
+      run_due 返回值也不多出 autogen 键。考题执行器由
+      start_memory_maintenance 注入模型考官（skills/
+      exam_executor，2026-12-03 接线）：草稿真考、存量待考
+      草稿补考；考官不可用时保持待考、不降级放行。
     """
 
     def __init__(self, store, state_path, decay_interval_seconds=24 * 3600,
@@ -2574,8 +2575,8 @@ class MemoryMaintenanceScheduler:
         只管节奏：到期才跑、跑没跑成都记本次时间下个间隔再试、
         异常只记日志绝不拖垮调度。runner 的摘要（status 与
         计数）顺手记进维护状态，草稿细账在草稿区自己的队列
-        文件里（manage.py skills 查得到）。生产口径没配考题
-        执行器：草稿落区待考，摘要里的 draft 数就是这么来的，
+        文件里（manage.py skills 查得到）。考官不可用（没 Key/
+        断线）时草稿保持待考，摘要里的 draft 数会含这部分，
         不是故障。
         """
         runner = self._autogen_runner
@@ -2592,7 +2593,7 @@ class MemoryMaintenanceScheduler:
                 state["autogen_last_summary"] = {
                     field: result.get(field)
                     for field in (
-                        "records", "signals", "generated",
+                        "records", "signals", "generated", "examined",
                         "pending_approval", "draft", "exam_failed",
                         "rejected", "skipped_unchanged",
                     )
@@ -2784,14 +2785,32 @@ def start_memory_maintenance(store):
 
     # 技能生成接线（2026-12-03）：批跑器构造要碰草稿区目录，
     # 构造失败只记日志、这项任务不挂——绝不拦维护调度启动
-    # （与工具层服务的挂载口径一致）。生产不传 exam_executor：
-    # 草稿落区待考，不新增真实模型调用（见 autogen_wiring
-    # 文件头）。
+    # （与工具层服务的挂载口径一致）。考题执行器同日接线：
+    # 模型考官走 store 的整理路由（与判官共用月度账，见
+    # skills/exam_executor 文件头）；考官构造失败只降级成
+    # 「没配考官」（草稿落区待考），不拦批跑器挂载。
     autogen_runner = None
     try:
         from skills import autogen_wiring
 
-        autogen_runner = autogen_wiring.make_maintenance_runner()
+        exam_executor = None
+        try:
+            from skills import exam_executor as _exam_executor_mod
+
+            _organizing_router = None
+            _organizing_factory = getattr(store, "organizing_router", None)
+            if callable(_organizing_factory):
+                _organizing_router = _organizing_factory()
+            exam_executor = _exam_executor_mod.build_exam_executor(
+                router=_organizing_router
+            )
+        except Exception:
+            logger.warning(
+                "技能考题执行器构造失败：草稿只落区待考。", exc_info=True
+            )
+        autogen_runner = autogen_wiring.make_maintenance_runner(
+            exam_executor=exam_executor
+        )
     except Exception:
         logger.warning(
             "技能生成接线构造失败：技能生成批次暂不挂载。", exc_info=True
