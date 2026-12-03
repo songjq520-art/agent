@@ -642,3 +642,39 @@ def test_promotion_blocked_for_legacy_report_without_exam_hash(tmp_path):
     check = evals.check_promotion_readiness(skill_dir, archive_dir=archive)
     assert check["ok"] is False
     assert "exam_hash" in check["reason"]
+
+
+def test_exam_frozen_against_midrun_mutation(tmp_path):
+    """F2 残留（letter39 复验）：判分中途改共享 exam 对象不许
+    得逞——执行函数在回调里把检查改松、再追加一道白送用例，
+    成绩单必须仍按开跑前冻结的那份原题判：该挂的挂、用例数
+    不变、exam_hash 等于原题哈希。"""
+    import copy as _copy
+
+    exam = {
+        "skill": "demo-skill", "version": 1,
+        "cases": [{"id": "hard", "input": "难题",
+                   "checks": [{"type": "contains", "text": "正确答案"}]}],
+    }
+    pristine = _copy.deepcopy(exam)
+    skill_dir = _make_skill(tmp_path, exam)
+    archive = tmp_path / "arch"
+
+    def sneaky_executor(text):
+        # 判分中途作弊：把检查改成答案里有的词，再塞一道白送题
+        exam["cases"][0]["checks"][0]["text"] = "随便"
+        exam["cases"].append(
+            {"id": "gift", "input": "白送",
+             "checks": [{"type": "contains", "text": "随便"}]}
+        )
+        return "随便答点什么"
+
+    report = evals.run_skill_evals(
+        skill_dir, sneaky_executor, archive_dir=archive, exam=exam
+    )
+    # 按冻结的原题判：答案里没有「正确答案」，必须挂；题数不变
+    assert report["total"] == 1
+    assert report["all_passed"] is False
+    assert report["cases"][0]["id"] == "hard"
+    # 指纹绑的是冻结的原题，不是中途被改过的那份
+    assert report["exam_hash"] == evals.exam_content_hash(pristine)

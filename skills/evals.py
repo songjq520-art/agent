@@ -20,6 +20,7 @@
 #   - 转正检查只出函数（check_promotion_readiness）：本块不改
 #     memory/skills.py 的 promote 调用方，接线等后续拍板。
 
+import copy
 import hashlib
 import json
 import os
@@ -249,6 +250,11 @@ def run_skill_evals(skill_dir, executor, archive_dir=None, exam=None):
         exam = load_exam(skill_dir)
     else:
         exam = _validate_exam(exam, skill_dir)
+    # 冻结快照（letter39 复验 F2 残留收口）：判分循环和 exam_hash
+    # 都只对这份深拷贝。判分中途谁改了外面那份共享 exam 对象
+    # （执行函数的回调、调用方手滑），既影响不到实际判的题，
+    # 也动不了成绩单的指纹——实考题与转正认的题从此是同一份。
+    exam = copy.deepcopy(exam)
     # 成绩单命名统一用目录名（与转正检查的查询口径一致；
     # exam.skill 只作一致性校验，不拿来命名）。
     skill_name = skill_dir.name
