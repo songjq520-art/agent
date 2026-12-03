@@ -6,12 +6,15 @@
 # 字幕下载用假 requests.get，不真调、不花钱。
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from tools import reach_tool
 from tools.audit import AuditLog
+from tools.errors import ToolError
 from tools.tool_gateway import ToolGateway
 from tools.tool_registry import get_tool
 
@@ -427,3 +430,184 @@ def test_bilibili_argv_matches_real_cli(monkeypatch):
     assert search_argv[1:5] == ["search", "--type", "video", "--json"]
     assert search_argv[-1] == "Muse"
     assert hot_argv == ["bili", "hot", "--json", "-n", "7"]
+
+
+# ---- 侧门：启动器 exe 被系统策略拦时回退解释器入口（2026-12-03） ----
+# 笔记本实测：pip 启动器 exe 被 SAC 拦（WinError 4551），
+# python -m yt_dlp / -c 调入口函数可跑。以下用替身模拟
+# subprocess.run 的启动层失败，验回退形态与触发边界。
+
+def _completed(stdout="", returncode=0, stderr=""):
+    return subprocess.CompletedProcess(
+        args=[], returncode=returncode, stdout=stdout, stderr=stderr,
+    )
+
+
+def _all_installed(monkeypatch):
+    monkeypatch.setattr(
+        reach_tool.shutil, "which", lambda name: "/fake/" + name)
+
+
+def test_run_cli_falls_back_to_module_form_on_oserror(monkeypatch):
+    # yt-dlp 启动器被拦（OSError）→ 自动改走 python -m yt_dlp，
+    # 原参数原样跟上，第二次的输出就是结果。
+    _all_installed(monkeypatch)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        if len(calls) == 1:
+            raise OSError(4551, "application control policy blocked this file")
+        return _completed("模块形态的输出")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    out = reach_tool._run_cli(["yt-dlp", "--version"], timeout=10)
+    assert out == "模块形态的输出"
+    assert len(calls) == 2
+    assert calls[0] == ["yt-dlp", "--version"]
+    assert calls[1][0] == sys.executable
+    assert calls[1][1:3] == ["-m", "yt_dlp"]
+    assert calls[1][3:] == ["--version"]
+
+
+def test_run_cli_falls_back_to_entrypoint_form_for_bili(monkeypatch):
+    # bili 没有 __main__：侧门是 python -c 调 bili_cli.cli:cli，
+    # 引导代码把 sys.argv[0] 还原成 bili，其余参数跟在后面。
+    _all_installed(monkeypatch)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        if len(calls) == 1:
+            raise PermissionError("blocked by policy")
+        return _completed('{"ok": true}')
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    out = reach_tool._run_cli(["bili", "hot", "--json", "-n", "3"], timeout=10)
+    assert out == '{"ok": true}'
+    assert len(calls) == 2
+    second = calls[1]
+    assert second[0] == sys.executable
+    assert second[1] == "-c"
+    assert "sys.argv = ['bili'] + sys.argv[1:]" in second[2]
+    assert "from bili_cli.cli import cli" in second[2]
+    assert second[3:] == ["hot", "--json", "-n", "3"]
+
+
+def test_run_cli_entrypoint_form_for_agent_reach(monkeypatch):
+    # agent-reach 同理：-c 调 agent_reach.cli:main。
+    _all_installed(monkeypatch)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        if len(calls) == 1:
+            raise OSError(4551, "blocked")
+        return _completed("doctor 报告")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    out = reach_tool._run_cli(["agent-reach", "doctor"], timeout=10)
+    assert out == "doctor 报告"
+    second = calls[1]
+    assert second[0] == sys.executable
+    assert second[1] == "-c"
+    assert "from agent_reach.cli import main" in second[2]
+    assert second[3:] == ["doctor"]
+
+
+def test_run_cli_no_fallback_without_side_door(monkeypatch):
+    # gh 没有侧门：启动 OSError 只跑一次、如实报启动失败。
+    _all_installed(monkeypatch)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        raise OSError("blocked")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    with pytest.raises(ToolError) as excinfo:
+        reach_tool._run_cli(["gh", "--version"], timeout=10)
+    assert len(calls) == 1
+    assert "启动失败" in str(excinfo.value)
+
+
+def test_run_cli_no_fallback_on_nonzero_exit_or_timeout(monkeypatch):
+    # 命令已经跑起来了（非零退出/超时）不是启动被拦：不重试、
+    # 不走侧门，按原口径报错。
+    _all_installed(monkeypatch)
+    calls = []
+
+    def fake_run_exit(argv, **kw):
+        calls.append(list(argv))
+        return _completed("", returncode=3, stderr="上游自己的错")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run_exit)
+    with pytest.raises(ToolError) as excinfo:
+        reach_tool._run_cli(["yt-dlp", "--version"], timeout=10)
+    assert len(calls) == 1
+    assert "报错退出" in str(excinfo.value)
+
+    calls.clear()
+
+    def fake_run_timeout(argv, **kw):
+        calls.append(list(argv))
+        raise subprocess.TimeoutExpired(cmd="yt-dlp", timeout=10)
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run_timeout)
+    with pytest.raises(ToolError) as excinfo:
+        reach_tool._run_cli(["yt-dlp", "--version"], timeout=10)
+    assert len(calls) == 1
+    assert "没回来" in str(excinfo.value)
+
+
+def test_run_cli_file_not_found_does_not_fallback(monkeypatch):
+    # which 说在、启动却 FileNotFoundError：不是策略拦截，
+    # 不许走侧门掩盖，如实报启动失败、只跑一次。
+    _all_installed(monkeypatch)
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        raise FileNotFoundError("gone")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    with pytest.raises(ToolError) as excinfo:
+        reach_tool._run_cli(["yt-dlp", "--version"], timeout=10)
+    assert len(calls) == 1
+    assert "启动失败" in str(excinfo.value)
+
+
+def test_run_cli_fallback_failure_reports_both_attempts(monkeypatch):
+    # 正门侧门都走不通：报错要把两边都说清。
+    _all_installed(monkeypatch)
+
+    def fake_run(argv, **kw):
+        raise OSError("blocked everywhere")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    with pytest.raises(ToolError) as excinfo:
+        reach_tool._run_cli(["yt-dlp", "--version"], timeout=10)
+    message = str(excinfo.value)
+    assert "启动失败" in message
+    assert "直接启动被拦" in message
+    assert "解释器入口也没走通" in message
+
+
+def test_doctor_report_via_fallback_is_labelled(monkeypatch):
+    # agent-reach 启动器被拦、侧门跑通：doctor_report 照常
+    # 带回并标注 doctor_via，不许留 doctor_error 假装失败。
+    _all_installed(monkeypatch)
+
+    def fake_run(argv, **kw):
+        if argv[0] == "agent-reach":
+            raise OSError(4551, "blocked")
+        assert argv[0] == sys.executable and argv[1] == "-c"
+        assert "from agent_reach.cli import main" in argv[2]
+        return _completed("doctor: all good")
+
+    monkeypatch.setattr(reach_tool.subprocess, "run", fake_run)
+    out = reach_tool._doctor({})
+    assert out["ok"] is True
+    assert out["data"]["doctor_report"] == "doctor: all good"
+    assert "doctor_error" not in out["data"]
+    assert "侧门" in out["data"]["doctor_via"]

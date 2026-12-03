@@ -49,6 +49,14 @@ GitHub 仓库 pip 直装）。
    收紧再补一条真实样本测试。（2026-12-03 已实测收紧：bili-cli
    0.6.2 须带 `--json`，信封与字段口径见 `tools/reach_tool.py`
    的 `_bilibili_items`／`_bilibili_result` 与定向测试夹具。）
+4. **启动器被 SAC 拦走侧门**（2026-12-03 BOOS 拍板）：pip 生成的
+   agent-reach／yt-dlp／bili 启动器 exe 被笔记本系统策略拦
+   （WinError 4551，SAC 不关）。`_run_cli` 先按原样启动，启动层
+   抛 OSError 时自动改走解释器入口重试一次：yt-dlp 走
+   `python -m yt_dlp`；agent-reach／bili 没有 `__main__`，走
+   `-c` 调入口函数（`agent_reach.cli:main`／`bili_cli.cli:cli`）。
+   gh 是签名 MSI 本体、不被拦，无侧门。doctor 报告若经侧门拿到，
+   返回里有 `doctor_via` 标注。
 
 ## 第二期（等 BOOS 拍板）
 
