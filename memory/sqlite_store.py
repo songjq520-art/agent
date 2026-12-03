@@ -869,6 +869,14 @@ class SQLiteStore:
                     "persona_shell_sha256": metadata.get(
                         "persona_shell_sha256"
                     ),
+                    # 灵魂投影标记（2026-12-03 入壳）：同性情投影
+                    # 口径，不进账本重建就会丢。
+                    "essence_projection": metadata.get(
+                        "essence_projection"
+                    ),
+                    "essence_shell_sha256": metadata.get(
+                        "essence_shell_sha256"
+                    ),
                 },
             },
             lock=self._ledger_lock,
@@ -1473,6 +1481,12 @@ class SQLiteStore:
             report["persona"] = self._persona_startup_check()
         except Exception:
             logger.warning("启动恢复：性情区校验失败。", exc_info=True)
+        # 灵魂一致性校验（2026-12-03 入壳第 ⑤ 环）：同性情口径，
+        # 冲突只挂待问、不覆盖任何一边；永不抛。
+        try:
+            report["essence"] = self._essence_startup_check()
+        except Exception:
+            logger.warning("启动恢复：灵魂校验失败。", exc_info=True)
         return report
 
 
@@ -3364,6 +3378,10 @@ class SQLiteStore:
         if meta.get("persona_projection"):
             # 性情投影行（追加决定八）：哪怕槽位标丢了，投影
             # 标记本身也单独算核心保护——只读投影不许自动动。
+            return True
+        if meta.get("essence_projection"):
+            # 灵魂投影行（2026-12-03 入壳）：同性情投影口径，
+            # 标记本身单独算核心保护。
             return True
         return bool(meta.get("is_rule") or meta.get("curated"))
 
@@ -6991,6 +7009,7 @@ class SQLiteStore:
                         if key_states.get(rec.get("key")) in (
                             _ledger.LEDGER_STATE_SUPERSEDED,
                             _ledger.LEDGER_STATE_DELETED,
+                            _ledger.LEDGER_STATE_QUARANTINED,
                         ):
                             continue
                         events.append({
@@ -11699,21 +11718,255 @@ class SQLiteStore:
             return ""
         return _persona_shell.build_persona_block(shell_text)
 
-    def ensure_identity_memories(self):
-        """身份种子接点（web 启动时调）：决定八起承担性情投影同步。
+    # ---------- 灵魂原件在壳（2026-12-03 BOOS 拍板入壳） ----------
+    #
+    # 《十二的灵魂》（十一勾勒、BOOS 2026-12-02 点头、2026-12-03
+    # 读后拍板入壳）与性情 17 条并行：17 条是骨（规矩），灵魂是
+    # 血肉（性情）。机制与决定八同一套、逐环对照：
+    #   ① 壳原件：SOUL.md 里 SOUL_ESSENCE 标记之间的全文（与
+    #      条文段同文件、不同标记，互不相干）；
+    #   ② 逐字复印件行：slot="essence"、meta 带 essence_projection
+    #      只读投影标记、protection_tier="pinned" 不占座；
+    #      _is_core_protected_row 对灵魂投影标记单独认；
+    #   ③ 单向同步/重印：sync_essence_projection 只读壳、写记忆，
+    #      永远不写壳；三方哈希分清冲突/改版/一致，口径同性情；
+    #   ④ 注入从壳原件生成：essence_injection_block 每次现读壳
+    #      （main.py 接点，排在性情块之前——先记住身份）；
+    #   ⑤ 一致性校验：verify_essence_consistency（启动恢复收尾
+    #      自动跑 _essence_startup_check）；冲突只挂待问
+    #      （auth_action="essence_conflict"），BOOS 裁定后以壳
+    #      为准时调 sync_essence_projection(force=True) 重印。
+    # 两套投影各走各的：性情同步不碰灵魂行、灵魂同步不碰性情行
+    # （行集按 slot/标记分开，测试钉住）。
 
-        返回 {"soul": {...}}：新建/调和时 status="added"（沿调用方
-        既有口径），精确结果在 persona_status 里（created /
-        reconciled / reprinted / ok / conflict / no_shell /
-        ledger_failed）。名字/电脑配置种子是 mem0 时代的事、账本
-        里已有，本函数不再重复种（旧桩注释的口径不变）。
+    def _essence_rows(self):
+        """活着的灵魂相关行：slot='essence' 或带灵魂投影标记的。
+
+        返回 [{"id", "text", "meta"}]，按 write_seq 从新到旧。
+        """
+        rows = []
+        cur = self._conn.execute(
+            "SELECT id, text, metadata_json FROM memories"
+            " WHERE superseded=0 AND deleted=0 AND voided=0"
+        )
+        for rid, text, meta_json in cur.fetchall():
+            try:
+                meta = json.loads(meta_json or "{}")
+            except Exception:
+                meta = {}
+            if meta.get("slot") == "essence" or meta.get(
+                "essence_projection"
+            ):
+                rows.append({"id": rid, "text": text or "", "meta": meta})
+        rows.sort(
+            key=lambda r: r["meta"].get("write_seq") or 0, reverse=True
+        )
+        return rows
+
+    def _essence_projection(self):
+        """当前活着的灵魂投影行（最新的一行）；没有返回 None。"""
+        for row in self._essence_rows():
+            if row["meta"].get("essence_projection"):
+                return row
+        return None
+
+    def _queue_essence_conflict_question(self, projection, shell_hash,
+                                         copy_hash):
+        """灵魂壳↔复印件冲突攒一条知情待问（先例：性情区冲突问）。
+
+        只知情、不裁决：冲突等 BOOS 裁定，程序不自决。
+        """
+        return self.pending_questions.add(
+            _pq.QUESTION_KIND_AUTH_CLAIM,
+            "灵魂壳原件与核心记忆复印件对不上（记忆 id：%s），"
+            "已挂起、两边都没动，等 BOOS 裁定。"
+            % (projection["id"],),
+            _pq.CHANGE_ATTEMPT_QUESTION_OPTIONS,
+            "灵魂一致性校验（2026-12-03 入壳，机制同追加决定八）："
+            "壳与复印件冲突不许程序自决或默默覆盖，挂起问 BOOS",
+            memory_id=projection["id"],
+            extra={
+                "auth_action": "essence_conflict",
+                "shell_sha256": shell_hash,
+                "copy_sha256": copy_hash,
+            },
+        )
+
+    def _print_essence_projection(self, shell_text, shell_hash):
+        """把壳灵魂全文逐字印成一行新的投影行（账本先行）。
+
+        返回新行 key；账本写不进去返回 None。调用方需持锁。
+        """
+        created_at = _now_iso()
+        meta = {
+            "source": "shell",
+            "confidence": 1.0,
+            "user_confirmed": True,
+            "created_at": created_at,
+            "write_seq": _next_write_seq(),
+            "turn_id": None,
+            "slot": "essence",
+            "is_rule": False,
+            "curated": False,
+            "protection_tier": _core_cap.TIER_PINNED,
+            "core_drawer": None,
+            "decay_kind": _decay.DECAY_KIND_STABLE,
+            "importance": "high",
+            "event_date": None,
+            "last_used_at": created_at,
+            "decay_state": _decay.DECAY_STATE_VERBATIM,
+            "essence_projection": True,
+            "essence_shell_sha256": shell_hash,
+        }
+        dates, sessions, _added = _decay.record_seen_occurrence(
+            None, None, _shanghai_today().isoformat(), None
+        )
+        meta["seen_dates"] = _decay._dump_seen_list(dates)
+        meta["seen_sessions"] = _decay._dump_seen_list(sessions)
+        return self._append_new_memory(shell_text, meta)
+
+    def sync_essence_projection(self, force=False):
+        """壳→记忆单向同步/重印（灵魂）。返回 {"status", ...}。
+
+        status 词汇同 sync_persona_projection：created / reprinted
+        / ok / conflict / no_shell / ledger_failed（另有 reconciled
+        ——只有 slot=essence 的无标记行时调和重印，正常流程不会
+        出现）。本函数永远不写壳文件。
+        """
+        shell_text = _persona_shell.read_shell_essence(
+            self._shell_soul_path
+        )
+        if not shell_text:
+            return {"status": "no_shell", "memory_id": None}
+        shell_hash = _persona_shell.clauses_sha256(shell_text)
+        with self._lock:
+            proj = None
+            others = []
+            for row in self._essence_rows():
+                if row["meta"].get("essence_projection") and proj is None:
+                    proj = row
+                else:
+                    others.append(row)
+            if proj is not None and not force:
+                stored = proj["meta"].get("essence_shell_sha256")
+                copy_hash = _persona_shell.clauses_sha256(proj["text"])
+                if copy_hash != stored:
+                    question = self._queue_essence_conflict_question(
+                        proj, shell_hash, copy_hash
+                    )
+                    return {
+                        "status": "conflict",
+                        "memory_id": proj["id"],
+                        "question_id": (question or {}).get("id"),
+                    }
+                if shell_hash == stored:
+                    return {"status": "ok", "memory_id": proj["id"]}
+            if proj is not None:
+                status = "reprinted"
+            elif others:
+                status = "reconciled"
+            else:
+                status = "created"
+            new_id = self._print_essence_projection(shell_text, shell_hash)
+            if new_id is None:
+                return {"status": "ledger_failed", "memory_id": None}
+            retire = ([proj] if proj is not None else []) + others
+            for row in retire:
+                if row["id"] == new_id:
+                    continue
+                try:
+                    self._supersede_row(
+                        row["id"], row["text"], row["meta"],
+                        new_id, shell_text,
+                    )
+                except Exception:
+                    logger.warning(
+                        "灵魂投影重印：旧行取代失败（新行已落账）。",
+                        exc_info=True,
+                    )
+            return {"status": status, "memory_id": new_id}
+
+    def verify_essence_consistency(self):
+        """壳↔复印件一致性校验（灵魂版，状态词汇同性情版）。"""
+        shell_text = _persona_shell.read_shell_essence(
+            self._shell_soul_path
+        )
+        if not shell_text:
+            return {"ok": False, "status": "no_shell"}
+        shell_hash = _persona_shell.clauses_sha256(shell_text)
+        with self._lock:
+            proj = self._essence_projection()
+            if proj is None:
+                return {
+                    "ok": False,
+                    "status": "legacy" if self._essence_rows()
+                    else "missing",
+                }
+            if proj["text"] == shell_text:
+                return {
+                    "ok": True, "status": "ok",
+                    "memory_id": proj["id"],
+                }
+            copy_hash = _persona_shell.clauses_sha256(proj["text"])
+            stored = proj["meta"].get("essence_shell_sha256")
+            if copy_hash == stored:
+                return {
+                    "ok": False, "status": "shell_changed",
+                    "memory_id": proj["id"],
+                }
+            question = self._queue_essence_conflict_question(
+                proj, shell_hash, copy_hash
+            )
+            return {
+                "ok": False, "status": "conflict",
+                "memory_id": proj["id"],
+                "question_id": (question or {}).get("id"),
+            }
+
+    def _essence_startup_check(self):
+        """启动恢复收尾的灵魂校验：没行不吵，只有真投影在场才
+        三方校验（冲突挂问在 verify 里）。"""
+        rows = self._essence_rows()
+        if not rows:
+            return {"status": "absent"}
+        if self._essence_projection() is None:
+            return {"status": "legacy_pending_sync"}
+        return self.verify_essence_consistency()
+
+    def essence_injection_block(self):
+        """每轮注入的灵魂块：现读壳原件生成，不读记忆复印件。
+
+        壳读不到返回空串（宁可不带，也不拿复印件冒充原件）。
+        """
+        shell_text = _persona_shell.read_shell_essence(
+            self._shell_soul_path
+        )
+        if not shell_text:
+            return ""
+        return _persona_shell.build_essence_block(shell_text)
+
+    def ensure_identity_memories(self):
+        """身份种子接点（web 启动时调）：决定八起承担性情投影同步，
+        2026-12-03 起兼承担灵魂投影同步（两套投影各走各的）。
+
+        返回 {"soul": {...}, "essence": {...}}：新建/调和时
+        status="added"（沿调用方既有口径），精确结果在
+        persona_status / essence_status 里（created / reconciled /
+        reprinted / ok / conflict / no_shell / ledger_failed）。
+        名字/电脑配置种子是 mem0 时代的事、账本里已有，本函数不
+        再重复种（旧桩注释的口径不变）。
         """
         result = self.sync_persona_projection()
         outcome = dict(result)
         outcome["persona_status"] = result.get("status")
         if result.get("status") in ("created", "reconciled"):
             outcome["status"] = "added"
-        return {"soul": outcome}
+        essence_result = self.sync_essence_projection()
+        essence_outcome = dict(essence_result)
+        essence_outcome["essence_status"] = essence_result.get("status")
+        if essence_result.get("status") in ("created", "reconciled"):
+            essence_outcome["status"] = "added"
+        return {"soul": outcome, "essence": essence_outcome}
 
     def backfill_timestamps(self):
         """补时间戳是 mem0 索引的事，SQLite 行里本来就有 created_at。"""

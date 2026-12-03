@@ -888,6 +888,17 @@ def run_question(prompt, task_type="question", budget_tracker=None, messages=Non
             _persona_block = ""
         if _persona_block:
             model_prompt = _persona_block + "\n\n" + model_prompt
+        # 灵魂注入（2026-12-03 入壳）：与性情区同一套口径——从壳
+        # SOUL.md 灵魂段原件现读生成、不读复印件；拼装失败不拦
+        # 聊天。排在性情块之前：先记住自己是谁，再记规矩（稿子
+        # 原话「先记住这个身份，再去学本事」）。
+        try:
+            _essence_block = memory_store.essence_injection_block()
+        except Exception:
+            logger.warning("灵魂注入拼装失败，本次不带灵魂继续。", exc_info=True)
+            _essence_block = ""
+        if _essence_block:
+            model_prompt = _essence_block + "\n\n" + model_prompt
     _mind_read_hint = _MIND_READ_HINT if _should_offer_mind_read(prompt) else ""
     model_prompt = (
         "【给十二的提示】" + _mind_read_hint
