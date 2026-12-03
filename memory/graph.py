@@ -234,12 +234,47 @@ class MemoryGraph:
                 return index
         return None
 
-    def _recompute_cooccurrence(self, entity_a, entity_b):
+    def _cooccurrence_death_ts(self, node_a, node_b):
+        """推共现边该记的失效时刻：同时提及两个实体的记忆里，
+        取它们 mentions 边上最晚的真实失效时间。推不出返回 None
+        （调用方再兜底占位）。"""
+        by_mem = {}
+        for edge in self.edges:
+            if edge.get("kind") != EDGE_MENTIONS:
+                continue
+            from_id, to_id = edge.get("from"), edge.get("to")
+            if isinstance(from_id, str) and from_id.startswith("mem:"):
+                mem_id, ent_id = from_id, to_id
+            elif isinstance(to_id, str) and to_id.startswith("mem:"):
+                mem_id, ent_id = to_id, from_id
+            else:
+                continue
+            if ent_id not in (node_a, node_b):
+                continue
+            ts = edge.get("invalid_at")
+            if ts and ts != INVALID_TS_UNKNOWN:
+                by_mem.setdefault(mem_id, {})[ent_id] = ts
+        candidates = [
+            max(ents.values())
+            for ents in by_mem.values()
+            if node_a in ents and node_b in ents
+        ]
+        return max(candidates) if candidates else None
+
+    def _recompute_cooccurrence(self, entity_a, entity_b, invalid_at=None):
         """重算两个实体之间的共现权重：同时连着的有效记忆节点数，上限 5。
 
         共现权重从记忆—实体边现算，不单记数——同一条记忆重放
         （重建、恢复）时不会把数翻倍；记忆失效后，共现权重也跟着降。
-        数到 0 时把这条边删掉。
+        数到 0 时**不删边**：标 invalid_at 留在图里（本模块口径
+        「作废只标失效、永不删、可按时间点回查」——letter40 #8：
+        旧实现直接 del，失效前成立过的共现从 edges_at(过去) 里
+        也消失，历史回查被抹掉）。失效时刻优先用调用方给的
+        （记忆失效的那个事件时间），没给就从两个实体的 mentions
+        边推，再推不出写 INVALID_TS_UNKNOWN 占位。现行权重清掉
+        （weight=None：现在没有有效共现，D2 口径）；日后有记忆
+        复活/新增让共现重新成立时，清 invalid_at 并重算权重
+        （D2 的复活自动恢复）。
         """
         node_a = entity_node_id(entity_a)
         node_b = entity_node_id(entity_b)
@@ -275,7 +310,14 @@ class MemoryGraph:
         index = self._edge_index(node_a, node_b, EDGE_COOCCURS)
         if not shared:
             if index is not None:
-                del self.edges[index]
+                edge = self.edges[index]
+                if not edge.get("invalid_at"):
+                    edge["invalid_at"] = (
+                        invalid_at
+                        or self._cooccurrence_death_ts(node_a, node_b)
+                        or INVALID_TS_UNKNOWN
+                    )
+                edge["weight"] = None
             return
         weight = min(len(shared), GRAPH_MAX_COOC_WEIGHT)
         if index is None:
@@ -291,6 +333,9 @@ class MemoryGraph:
             )
             index = len(self.edges) - 1
         self.edges[index]["weight"] = weight
+        if self.edges[index].get("invalid_at"):
+            # 共现重新成立（记忆复活/新增）：边跟着复活（D2）。
+            self.edges[index]["invalid_at"] = None
 
     def add_memory(self, key, text, entities, valid_at=None, source_seq=None):
         """把一条记忆接进图：记忆节点 + 记忆—实体边 + 实体两两共现边。
@@ -329,7 +374,8 @@ class MemoryGraph:
             ]
             for i in range(len(old_entities)):
                 for j in range(i + 1, len(old_entities)):
-                    self._recompute_cooccurrence(old_entities[i], old_entities[j])
+                    self._recompute_cooccurrence(
+                        old_entities[i], old_entities[j], invalid_at=valid_at)
         self.nodes[mem_id] = {
             "id": mem_id,
             "kind": "memory",
@@ -458,24 +504,36 @@ class MemoryGraph:
         )
         return True
 
-    def invalidate_edge(self, from_id, to_id, kind, invalid_at, reason=""):
+    def invalidate_edge(self, from_id, to_id, kind, invalid_at, reason="",
+                        scope=None):
         """作废一条边：只标 invalid_at，边留在图里（Graphiti 作废法）。
 
         必须带作废时间（不带不废，免得留下一条说不清什么时候废的
-        边）。只废第一条还有效的同型边；已经废了的不重复标。
-        返回 True 表示这次标上了。
+        边）。在同端点同型边里找第一条**还有效的**标上——旧作废
+        边留痕归留痕，不许挡住后来新连的有效边再被作废（letter40
+        #6：旧实现拿 _edge_index 取第一条同型边，碰上旧作废边就
+        直接放弃，新边永远废不掉）。给了 scope 就只认作用域相同
+        的那条（同义词边多作用域并存时定点作废）。
+        这是「显式作废」：标 invalid_explicit，记忆状态同步
+        （sync_validity）不许把它冲活（letter40 #7）——状态同步
+        只管因记忆状态而失效的边。返回 True 表示这次标上了。
         """
         if not from_id or not to_id or not kind or not invalid_at:
             return False
-        index = self._edge_index(from_id, to_id, kind)
-        if index is None:
-            return False
-        edge = self.edges[index]
-        if edge.get("invalid_at"):
-            return False
-        edge["invalid_at"] = invalid_at
-        edge["invalid_reason"] = reason or ""
-        return True
+        for edge in self.edges:
+            if edge.get("kind") != kind:
+                continue
+            if {edge.get("from"), edge.get("to")} != {from_id, to_id}:
+                continue
+            if scope is not None and edge.get("scope") != scope:
+                continue
+            if edge.get("invalid_at"):
+                continue
+            edge["invalid_at"] = invalid_at
+            edge["invalid_reason"] = reason or ""
+            edge["invalid_explicit"] = True
+            return True
+        return False
 
     def edge_history(self, from_id, to_id, kind=None):
         """两个节点之间的全部边（有效的 + 作废的），留痕回查用。
@@ -528,12 +586,14 @@ class MemoryGraph:
         """
         return [dict(e) for e in self.edges if e.get("kind") not in KNOWN_EDGE_KINDS]
 
-    def _recompute_cooccurrence_for_memory(self, key):
+    def _recompute_cooccurrence_for_memory(self, key, invalid_at=None):
         """一条记忆的实体两两共现边按现行有效记忆重算（D2）。
 
         共现权重只在 add_memory 时现算，记忆失效/复活后没人重算就会
         长期偏高/偏低——失效与同步路径都过这里补上。实体名单优先用
-        记忆节点里记的，节点不在时从 mentions 边现推。
+        记忆节点里记的，节点不在时从 mentions 边现推。invalid_at
+        是这条记忆的失效时刻（调用方有就给），共现边归零标失效时
+        用它当边的失效时刻，历史回查才对得上（letter40 #8）。
         """
         mem_id = memory_node_id(key)
         node = self.nodes.get(mem_id) or {}
@@ -554,7 +614,8 @@ class MemoryGraph:
                         names.append(name)
         for i in range(len(names)):
             for j in range(i + 1, len(names)):
-                self._recompute_cooccurrence(names[i], names[j])
+                self._recompute_cooccurrence(
+                    names[i], names[j], invalid_at=invalid_at)
 
     def mark_invalid(self, key, invalid_at):
         """一条记忆失效（被取代/删除）：它连出去的边都标 invalid_at。
@@ -569,7 +630,7 @@ class MemoryGraph:
             if edge.get("from") == mem_id or edge.get("to") == mem_id:
                 if not edge.get("invalid_at"):
                     edge["invalid_at"] = invalid_at
-        self._recompute_cooccurrence_for_memory(key)
+        self._recompute_cooccurrence_for_memory(key, invalid_at=invalid_at)
 
     def sync_validity(self, key_states, invalid_ts_by_key=None):
         """按账本状态同步边的有效期（单一事实来源是账本）。
@@ -581,6 +642,8 @@ class MemoryGraph:
         无关——任一记忆端点失效（superseded / deleted）整边即失效；
         只有全部记忆端点都是 current 时才清零 invalid_at；端点里有
         dormant（衰减标签，不是失效）或状态未知时不动这条边。
+        例外（letter40 #7）：带 invalid_explicit 标记的显式作废边
+        不许清零——显式作废是人的决定，不归记忆状态管。
         失效时间优先用 invalid_ts_by_key 给的事件时间；拿不到就写
         INVALID_TS_UNKNOWN 占位（确知失效、时刻不明）——不许拿边
         自己的 valid_at 冒充失效时间（那会让边在自己的有效期内就
@@ -627,11 +690,18 @@ class MemoryGraph:
                 state == _ledger.LEDGER_STATE_CURRENT for state in states
             ):
                 if edge.get("invalid_at"):
+                    if edge.get("invalid_explicit"):
+                        # 显式作废的边不归状态同步管：两端记忆
+                        # 都现行，也不许把明确否掉的关系冲活
+                        # （letter40 #7；重建路径同口径——
+                        # graph_edge 事件在 sync 之后才重放）。
+                        continue
                     edge["invalid_at"] = None
                     affected.update(mem_keys)
             # 其余（端点含 dormant / 未知状态）：不动。
         for key in affected:
-            self._recompute_cooccurrence_for_memory(key)
+            self._recompute_cooccurrence_for_memory(
+                key, invalid_at=invalid_ts_by_key.get(key))
 
     # ---------- 从账本重建 ----------
 
@@ -768,6 +838,7 @@ class MemoryGraph:
                     kind,
                     event.get("invalid_at") or event.get("ts"),
                     reason=event.get("reason") or "",
+                    scope=event.get("scope"),
                 )
                 continue
             if kind == EDGE_SYNONYM:
@@ -937,9 +1008,17 @@ class MemoryGraph:
         adjacency = self._adjacency(include_history=include_history, scope=scope)
         if not adjacency:
             return {}
+        # 全节点集 = 邻接表键 ∪ 所有邻居：只有入边的有向终点
+        # （如取代边指向的新记忆）不在邻接表键里，但它必须能
+        # 接到分数、也必须能当种子——旧实现只认邻接表键，这类
+        # 节点被整段丢掉，旧记忆顺取代边召不回新记忆
+        # （letter40 #9）。
+        nodes = set(adjacency)
+        for neighbors in adjacency.values():
+            nodes.update(neighbor for neighbor, _w in neighbors)
         personalization = {}
         valid_seeds = [
-            name for name in (seed_entities or []) if entity_node_id(name) in adjacency
+            name for name in (seed_entities or []) if entity_node_id(name) in nodes
         ]
         if valid_seeds:
             share = 1.0 / len(valid_seeds)
@@ -949,7 +1028,7 @@ class MemoryGraph:
             if not isinstance(score, (int, float)) or score <= 0:
                 continue
             node_id = memory_node_id(key)
-            if node_id not in adjacency:
+            if node_id not in nodes:
                 continue
             personalization[node_id] = personalization.get(node_id, 0.0) + (
                 float(score) * GRAPH_PASSAGE_WEIGHT
@@ -976,7 +1055,7 @@ class MemoryGraph:
                     continue
                 for neighbor, weight in neighbors:
                     nxt[neighbor] = nxt.get(neighbor, 0.0) + share * weight
-            for node_id in adjacency:
+            for node_id in nodes:
                 base = (1.0 - damping) * personalization.get(node_id, 0.0)
                 scores[node_id] = base + nxt.get(node_id, 0.0)
         out = {}

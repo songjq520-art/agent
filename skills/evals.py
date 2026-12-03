@@ -24,6 +24,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,7 +34,9 @@ _CHECKER_TYPES = ("contains", "not_contains", "tool_called", "json_structure")
 
 
 def _now_iso():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    # 微秒精度：同秒连跑两次时 ran_at 也分得出先后（letter40 #3：
+    # 秒精度下同秒两份成绩单谁新谁旧只能靠文件枚举顺序，不可靠）。
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def default_archive_dir():
@@ -219,10 +222,15 @@ def _run_check(check, text, tool_names):
             "detail": "输出是 JSON 但顶层不是对象。",
         }
     missing = [k for k in expected["keys"] if k not in parsed]
-    wrong = {
-        k: (parsed.get(k), v)
-        for k, v in expected["fields"].items() if parsed.get(k) != v
-    }
+    # fields 比对必须先看键在不在：parsed.get(k) 把「缺键」和
+    # 「键在、值为 null」都算成 None，期望值正好是 None 时缺键
+    # 会被误判通过（letter40 #4）。缺键单独记成 <缺失>。
+    wrong = {}
+    for k, v in expected["fields"].items():
+        if k not in parsed:
+            wrong[k] = ("<缺失>", v)
+        elif parsed[k] != v:
+            wrong[k] = (parsed[k], v)
     passed = not missing and not wrong
     detail = ""
     if missing:
@@ -295,15 +303,33 @@ def run_skill_evals(skill_dir, executor, archive_dir=None, exam=None):
 
 def _archive_report(report, archive_dir):
     """成绩单落盘：一个运行一个文件（原子写，写一半断电不留
-    半个文件）。文件名带技能名和时间戳，同秒撞名加序号。"""
+    半个文件）。文件名带技能名和时间戳，同秒撞名加序号。
+
+    文件名直接拼字符串，不许用 Path.with_suffix：技能名带点
+    （foo.bar）时 with_suffix 会把第一个点之后连时间戳一起当
+    后缀换掉，成绩单写成 foo.json、查询永远找不到；撞名循环
+    里再 with_suffix 目标恒不变、直接死循环（letter40 #1）。
+    撞名占位用 O_EXCL 独占创建：两个同秒并发运行各占各的名，
+    不许先 exists 后 replace、后完成者把先完成者覆盖掉
+    （letter40 #2）。占下的空文件随后被 os.replace 换成正文；
+    万一进程死在中间，只留一个空文件，查询端按坏文件跳过。"""
     archive_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-    base = archive_dir / f"{report['skill']}-{stamp}"
-    target = base.with_suffix(".json")
+    base_name = f"{report['skill']}-{stamp}"
     counter = 1
-    while target.exists():
-        counter += 1
-        target = base.with_name(f"{base.name}-{counter}").with_suffix(".json")
+    while True:
+        name = (
+            f"{base_name}.json" if counter == 1
+            else f"{base_name}-{counter}.json"
+        )
+        target = archive_dir / name
+        try:
+            claim_fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            counter += 1
+            continue
+        os.close(claim_fd)
+        break
     fd, tmp_path = tempfile.mkstemp(
         prefix=target.name + ".tmp.", dir=str(archive_dir)
     )
@@ -316,19 +342,41 @@ def _archive_report(report, archive_dir):
             os.unlink(tmp_path)
         except OSError:
             pass
+        try:
+            os.unlink(target)  # 占位是我们独占的，写失败就撤掉
+        except OSError:
+            pass
         raise
     return target
 
 
 # ---------- 查成绩单 / 转正检查 ----------
 
+def _archive_seq(path):
+    """成绩单文件名里的归档序号：<技能>-<时间戳>.json 是第 1 份，
+    <技能>-<时间戳>-N.json 是第 N 份（同秒撞名时按归档先后递增）。
+    解析不出按 1 算。"""
+    match = re.search(r"-\d{8}T\d{6}(?:-(\d+))?\.json$", path.name)
+    if match and match.group(1):
+        return int(match.group(1))
+    return 1
+
+
 def latest_report(skill_name, archive_dir=None):
     """某技能最近一次的成绩单，没有返回 None。按 ran_at 比，
-    不按文件名猜。坏文件跳过，不许一份坏存档把查询带崩。"""
+    不按文件名猜。坏文件跳过，不许一份坏存档把查询带崩。
+
+    ran_at 不是字符串（缺失、被写成数字等）的存档按坏文件
+    跳过——拿它和字符串比大小会直接 TypeError 打崩查询
+    （letter40 #5）。ran_at 相等（存量秒精度成绩单同秒两份）
+    时按文件名里的归档序号定先后，序号大的更新，不许靠
+    glob 枚举顺序碰运气（letter40 #3；新成绩单 ran_at 已是
+    微秒精度，正常不会相等）。"""
     archive_dir = Path(archive_dir) if archive_dir else default_archive_dir()
     if not archive_dir.exists():
         return None
     best = None
+    best_key = None
     for path in archive_dir.glob(f"{skill_name}-*.json"):
         try:
             report = json.loads(path.read_text(encoding="utf-8"))
@@ -336,8 +384,13 @@ def latest_report(skill_name, archive_dir=None):
             continue
         if not isinstance(report, dict) or report.get("skill") != skill_name:
             continue
-        if best is None or (report.get("ran_at") or "") > (best.get("ran_at") or ""):
+        ran_at = report.get("ran_at")
+        if not isinstance(ran_at, str) or not ran_at:
+            continue
+        key = (ran_at, _archive_seq(path))
+        if best_key is None or key > best_key:
             best = report
+            best_key = key
     return best
 
 

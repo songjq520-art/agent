@@ -55,6 +55,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from urllib.parse import urlparse
 
 import requests
@@ -62,7 +63,8 @@ import requests
 from tools.errors import ToolError
 from tools.tool_registry import get_tool, register_tool
 
-_MAX_OUTPUT_CHARS = 200_000  # 上游 CLI 原始输出上限，防爆内存
+_MAX_OUTPUT_CHARS = 200_000  # 上游 CLI stdout 回读上限（字节），防爆内存
+_MAX_STDERR_CHARS = 32_000  # stderr 回读上限（字节），同样防爆内存
 _MAX_TRANSCRIPT_CHARS = 8_000
 _MAX_DESCRIPTION_CHARS = 1_000
 _UPSTREAMS = ("agent-reach", "yt-dlp", "gh", "bili")
@@ -111,15 +113,38 @@ def _spawn(argv, timeout, encoding, label, env=None):
     """实际跑一条命令；超时翻译成 ToolError（label 是给人看
     的命令名——侧门形态下 argv[0] 是 python 路径，别把它
     报进错误信息里）。env 是给子进程的完整环境（None＝继承
-    本进程环境）；正门与侧门两次启动都原样带上。"""
-    try:
-        return subprocess.run(
-            argv, capture_output=True, text=True,
-            encoding=encoding, errors="replace", timeout=timeout,
-            env=env,
-        )
-    except subprocess.TimeoutExpired:
-        raise ToolError(f"{label} 跑了 {timeout} 秒没回来，这次没拿到结果。")
+    本进程环境）；正门与侧门两次启动都原样带上。
+
+    输出限量回读（letter40 #11）：子进程的 stdout/stderr 先
+    落临时文件，跑完只回读上限以内的字节再解码——内存里
+    永远只留上限大小。旧实现 capture_output=True 是先把
+    全量输出收进内存、进程结束后再截断，上游海量输出时
+    截断救不了内存。返回与 subprocess.run 同形的
+    CompletedProcess（stdout/stderr 是已解码的字符串）。"""
+    with tempfile.TemporaryFile() as out_file, \
+            tempfile.TemporaryFile() as err_file:
+        try:
+            proc = subprocess.run(
+                argv, stdout=out_file, stderr=err_file,
+                timeout=timeout, env=env,
+            )
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"{label} 跑了 {timeout} 秒没回来，这次没拿到结果。")
+        if proc.stdout is not None or proc.stderr is not None:
+            # 真 subprocess.run 在输出重定向到文件时返回的
+            # stdout/stderr 恒为 None；不是 None 说明 run 被
+            # 替身顶替（测试），按替身给的结果原样用。
+            return proc
+        out_file.seek(0)
+        out_bytes = out_file.read(_MAX_OUTPUT_CHARS)
+        err_file.seek(0)
+        err_bytes = err_file.read(_MAX_STDERR_CHARS)
+    return subprocess.CompletedProcess(
+        argv,
+        proc.returncode,
+        out_bytes.decode(encoding or "utf-8", errors="replace"),
+        err_bytes.decode(encoding or "utf-8", errors="replace"),
+    )
 
 
 def _run_cli_marked(argv, timeout=60, encoding="utf-8", env=None):
@@ -354,12 +379,19 @@ def _github_search(args):
     query = (args.get("query") or "").strip()
     if not query:
         return {"ok": False, "data": None, "error": "搜索词是空的。"}
+    if query.startswith("-"):
+        return {"ok": False, "data": None,
+                "error": "搜索词不能以 - 开头（会被上游当成命令选项）。"}
     limit = args.get("limit") or 5
     try:
+        # 选项都排在前面，query 用 -- 隔离后放最后：搜索文本里
+        # 就算混了 - 开头的词，也只会被 gh 当搜索词，不会进
+        # 选项解析（letter40 #10，与 youtube/github_repo 两个
+        # 入口已有的防选项注入口径对齐）。
         payload = _run_cli_json(
-            ["gh", "search", "repos", query,
+            ["gh", "search", "repos",
              "--json", "nameWithOwner,description,stargazersCount,url,updatedAt",
-             "--limit", str(limit)],
+             "--limit", str(limit), "--", query],
             timeout=60,
         )
     except ToolError as exc:
