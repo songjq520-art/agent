@@ -63,6 +63,7 @@ from tools.search import SearchService
 from tools.calc_tool import register_calc_tools
 from tools.command_tool import register_command_tools
 from tools.fetch_tool import register_fetch_tool
+from tools.reach_tool import register_reach_tools
 from tools.file_tool import register_file_tools
 from tools.memory_tool import register_memory_tools
 from tools.timer_tool import register_timer_tools
@@ -456,6 +457,9 @@ class AgentLoop:
         register_command_tools()
         register_timer_tools()
         register_fetch_tool()
+        # Agent-Reach 接入（2026-12-02）：上网找资料的只读工具
+        # （YouTube/GitHub/Bilibili＋体检），重复调不报错。
+        register_reach_tools()
 
     # ---------- 进度 ----------
 
