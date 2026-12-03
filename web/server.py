@@ -2194,6 +2194,14 @@ class MemoryMaintenanceScheduler:
       False）；窗口台账与口径作废校验（G3-U4）都在跑批器里，
       这里只管节奏（默认 24 小时一批）与状态键。没注入就没有
       这项任务，run_due 返回值也不多出 shadow 键。
+    - 技能生成接线（2026-12-03）：autogen_runner 注入时多一项
+      每日任务——调 skills/autogen_wiring 跑一批技能生成（读
+      任务记录聚簇经历信号→提炼草稿→考题→待转正队列，绝不
+      自动转正）；批跑器自己管指纹去重与草稿区，这里只管节奏
+      （默认 24 小时一批）与状态键。没注入就没有这项任务，
+      run_due 返回值也不多出 autogen 键。生产口径不配考题
+      执行器（配上就得调模型，本轮不新增真实模型调用），草稿
+      落区待考、状态如实记。
     """
 
     def __init__(self, store, state_path, decay_interval_seconds=24 * 3600,
@@ -2201,7 +2209,8 @@ class MemoryMaintenanceScheduler:
                  tick_seconds=3600, now_fn=None, network_probe=None,
                  probe_interval_seconds=900, backup_runner=None,
                  backup_hour=3, backup_minute=51, on_network_recovered=None,
-                 shadow_runner=None, shadow_interval_seconds=24 * 3600):
+                 shadow_runner=None, shadow_interval_seconds=24 * 3600,
+                 autogen_runner=None, autogen_interval_seconds=24 * 3600):
         self._store = store
         self._state_path = Path(state_path)
         self._decay_interval = float(decay_interval_seconds)
@@ -2234,6 +2243,13 @@ class MemoryMaintenanceScheduler:
         # shadow 键（旧测试按原样断言）。
         self._shadow_runner = shadow_runner
         self._shadow_interval = float(shadow_interval_seconds)
+        # 技能生成接线（2026-12-03）：autogen_runner 由
+        # start_memory_maintenance 注入（内部走
+        # skills/autogen_wiring），没注入就是没这项任务——与
+        # shadow_runner 同一套路，run_due 返回值不多出
+        # autogen 键（旧测试按原样断言）。
+        self._autogen_runner = autogen_runner
+        self._autogen_interval = float(autogen_interval_seconds)
 
     def _load_state(self):
         try:
@@ -2268,10 +2284,13 @@ class MemoryMaintenanceScheduler:
             ran["backup"] = False
         if self._shadow_runner is not None:
             ran["shadow"] = False
+        if self._autogen_runner is not None:
+            ran["autogen"] = False
         self._run_decay_due(state, now, ran)
         self._run_self_check_due(state, now, ran)
         self._run_backup_due(state, now, ran)
         self._run_shadow_due(state, now, ran)
+        self._run_autogen_due(state, now, ran)
         self._pending_known = bool(state.get("self_check_pending")) or bool(
             state.get("backup_pending")
         )
@@ -2547,6 +2566,46 @@ class MemoryMaintenanceScheduler:
         state[key] = now
         ran["shadow"] = True
 
+    def _run_autogen_due(self, state, now, ran):
+        """技能生成接线（2026-12-03）：每日一批，把任务记录里
+        反复干成的成套做法提炼成技能草稿（过考题的进待转正
+        队列，绝不自动转正）——runner（skills/autogen_wiring）
+        自己管信号聚簇、指纹去重与草稿区，这里照 shadow 的套路
+        只管节奏：到期才跑、跑没跑成都记本次时间下个间隔再试、
+        异常只记日志绝不拖垮调度。runner 的摘要（status 与
+        计数）顺手记进维护状态，草稿细账在草稿区自己的队列
+        文件里（manage.py skills 查得到）。生产口径没配考题
+        执行器：草稿落区待考，摘要里的 draft 数就是这么来的，
+        不是故障。
+        """
+        runner = self._autogen_runner
+        if runner is None:
+            return
+        key = "autogen_last_run"
+        last = state.get(key)
+        if isinstance(last, (int, float)) and now - float(last) < self._autogen_interval:
+            return
+        try:
+            result = runner() or {}
+            if isinstance(result, dict):
+                state["autogen_last_status"] = result.get("status")
+                state["autogen_last_summary"] = {
+                    field: result.get(field)
+                    for field in (
+                        "records", "signals", "generated",
+                        "pending_approval", "draft", "exam_failed",
+                        "rejected", "skipped_unchanged",
+                    )
+                }
+            logger.info("记忆维护：技能生成批次已跑，结果 %s。", result)
+        except Exception:
+            logger.warning(
+                "记忆维护：技能生成批次跑失败，下个间隔再试。", exc_info=True
+            )
+            state["autogen_last_status"] = "error"
+        state[key] = now
+        ran["autogen"] = True
+
     def stop(self):
         self._stop.set()
 
@@ -2723,6 +2782,21 @@ def start_memory_maintenance(store):
         return curator_shadow_runner.run_daily_shadow_batch(
             store, memory_dir)
 
+    # 技能生成接线（2026-12-03）：批跑器构造要碰草稿区目录，
+    # 构造失败只记日志、这项任务不挂——绝不拦维护调度启动
+    # （与工具层服务的挂载口径一致）。生产不传 exam_executor：
+    # 草稿落区待考，不新增真实模型调用（见 autogen_wiring
+    # 文件头）。
+    autogen_runner = None
+    try:
+        from skills import autogen_wiring
+
+        autogen_runner = autogen_wiring.make_maintenance_runner()
+    except Exception:
+        logger.warning(
+            "技能生成接线构造失败：技能生成批次暂不挂载。", exc_info=True
+        )
+
     healthcheck_wakeup = _healthcheck_wakeup(store, memory_dir)
     scheduler = MemoryMaintenanceScheduler(
         store,
@@ -2744,6 +2818,10 @@ def start_memory_maintenance(store):
         shadow_runner=_shadow_runner,
         shadow_interval_seconds=_maintenance_interval_value(
             "SHIER_SHADOW_INTERVAL_HOURS", 24
+        ) * 3600,
+        autogen_runner=autogen_runner,
+        autogen_interval_seconds=_maintenance_interval_value(
+            "SHIER_AUTOGEN_INTERVAL_HOURS", 24
         ) * 3600,
         on_network_recovered=(
             healthcheck_wakeup.on_network_recovered
