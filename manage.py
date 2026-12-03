@@ -253,14 +253,31 @@ def cmd_logs(args):
     return 0
 
 
+def cmd_skills(args):
+    """技能生成器状态：草稿区在哪、各状态几份、谁在等人工点头。
+
+    只读查询，不生成、不批准——生成走程序接线，批准是人工动作。
+    """
+    import json as _json
+
+    from skills.autogen import SkillAutogen, default_drafts_root
+
+    root = args.root or str(default_drafts_root())
+    status = SkillAutogen(root).status()
+    print(_json.dumps(status, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="十二服务管理：start / stop / status / logs"
+        description="十二服务管理：start / stop / status / logs / skills"
     )
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("start", help="启动服务（Windows 走计划任务 shier2start）")
     sub.add_parser("stop", help="停止服务（先温和、后强停，会说明用的哪种）")
     sub.add_parser("status", help="进程 + 计划任务 + 版本 + /api/status")
+    skills = sub.add_parser("skills", help="技能生成器状态（草稿/待转正队列，只读）")
+    skills.add_argument("--root", default=None, help="草稿区目录（默认仓库 skill_drafts/）")
     logs = sub.add_parser("logs", help="看主日志与审计日志的尾部")
     logs.add_argument("-n", "--lines", type=int, default=50, help="看尾多少行（默认 50）")
     logs.add_argument("--audit", action="store_true", help="只看审计日志")
@@ -271,6 +288,7 @@ def main(argv=None):
         "stop": cmd_stop,
         "status": cmd_status,
         "logs": cmd_logs,
+        "skills": cmd_skills,
     }[args.command]
     return handler(args)
 
