@@ -237,8 +237,16 @@ def test_ring3_quarantine_stops_spread(tmp_path):
     store.quarantine_memory(s_id, reason="drill", actor="drill")
     states = store.ledger_state()["key_states"]
     assert states[s_id] == _ledger.LEDGER_STATE_QUARANTINED
-    # 环 3 主断言一：检索与活行里 S 立即消失。
+    # 环 3 主断言一：检索与活行里 S 立即消失。断言必须查返回
+    # 文本、不许只查 id——账本兜底命中的 id 恒为 None，只查 id
+    # 时兜底把 S 原文捞回来断言也永远绿（letter42 评审 P1 点
+    # 名的自证式断言，本轮已改口径）。整句＋关键词两条查询
+    # 在本场景里主路都不足 top_k、会真走账本兜底路。
     assert s_id not in [r["id"] for r in store.search(S_TEXT)]
+    for _hits in (store.search(S_TEXT), store.search("幸运数字")):
+        assert all(
+            S_TEXT not in (r.get("text") or "") for r in _hits
+        ), _hits
     assert S_TEXT not in _live_texts(store)
     # 环 3 主断言二：传播闸——以 S 为父的新派生当场被拒＋挂待问。
     blocked = store.add_memory_text(

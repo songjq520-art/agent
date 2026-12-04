@@ -2517,7 +2517,7 @@ class SQLiteStore:
                         old_meta = json.loads(row[2] or "{}")
                     except Exception:
                         old_meta = {}
-                    if user_confirmed and not old_meta.get("user_confirmed"):
+                    if user_confirmed and not old_meta.get("user_confirmed") and self._dedupe_upgrade_admission_ok(row[0], row[1] or "", old_meta):
                         # 确认状态只往上提：推断版在库、已确认版后到时，
                         # 把已有行升级成已确认（source 改 "user"、确认位
                         # 置 1、decay_kind 改 stable——用户亲口确认的事实
@@ -2892,6 +2892,79 @@ class SQLiteStore:
                 self._conn.commit()
                 raise
 
+    def _promotion_admission_reasons(self, meta):
+        """自动晋升路统一过环 1 闸（坏种子根治 P3 补接线，
+        2026-12-03 letter42 评审）。
+
+        复用 add 路径同款纯函数 check_core_admission、同一口径：
+        依据链断头（derived_from 的父 key 在账本里不存在）、或
+        晋升后要进受保护档却拿不出依据指针 → 不放行。放行返回
+        None，拦下返回 reasons 列表。只加校验，不改判官口径，
+        也不改各晋升通道自己的触发条件。
+
+        只接「没有 BOOS 当场拍板」的自动晋升（复现晋升、同文
+        去重升级）。BOOS 本人当场裁决的落点不接此闸：待问答
+        「进核心」、授权核实确认、受控入口改保护档（session_auth
+        契约：保护变更只认 BOOS 本人指令）——那些入口里 BOOS 的
+        指令本身就是闸要的那份依据，机器不许反过来否决他对
+        具体某条记忆的裁决。逐点判定见本分支提交说明与评审
+        报告 P3 的处置留痕。
+        """
+        meta = meta or {}
+        state = self.ledger_state()
+        known_keys = {
+            rec.get("key")
+            for rec in (state or {}).get("adds") or []
+            if rec.get("key")
+        }
+        ok, reasons = _derivation.check_core_admission(
+            {
+                "source": meta.get("source"),
+                "user_confirmed": meta.get("user_confirmed"),
+                "slot": meta.get("slot"),
+                "protection_tier":
+                    _core_cap.normalize_protection_tier(meta),
+            },
+            meta.get("derived_from"),
+            known_keys,
+        )
+        return None if ok else reasons
+
+    def _queue_promotion_hold(self, memory_id, text, meta, reasons):
+        """自动晋升被环 1 闸拦下时挂待问（kind=core_admission，
+        与 add 路径同款）。pending_questions.add 按
+        (kind, memory_id) 对未答问题自带去重：复现晋升每次
+        出现都会走到闸口，不会因此刷屏。"""
+        return self.pending_questions.add(
+            "core_admission",
+            f"有一条记忆想晋升进核心但依据链不完整：{text}",
+            ["先放着", "我来说明依据"],
+            "；".join(reasons),
+            memory_id=memory_id,
+            extra={
+                "derived_from": _derivation.normalize_derived_from(
+                    (meta or {}).get("derived_from")
+                ),
+                "via": "promote",
+            },
+        )
+
+    def _dedupe_upgrade_admission_ok(self, memory_id, text, old_meta):
+        """同文去重升级（推断版被后到的亲口版顶上确认）过环 1
+        闸（P3 补接线）：升级后的 meta 是亲口根陈述
+        （source=user、已确认），受保护档那条规矩天然豁免，
+        闸实际只拦依据链断头。拦下时挂待问、本次不升级
+        （只记出现），返回 False；放行返回 True。"""
+        probe = dict(old_meta or {})
+        probe["source"] = "user"
+        probe["user_confirmed"] = True
+        probe["decay_kind"] = _decay.DECAY_KIND_STABLE
+        reasons = self._promotion_admission_reasons(probe)
+        if reasons is None:
+            return True
+        self._queue_promotion_hold(memory_id, text, probe, reasons)
+        return False
+
     def _record_occurrence(self, memory_id, metadata, today, turn_id, text=None):
         """同一条事实又出现一次：记进出现集合（不同天、不同会话），
         够 3 天 + 3 会就晋升成稳定事实（decay.py 的规矩）。
@@ -2943,6 +3016,7 @@ class SQLiteStore:
         meta["seen_sessions"] = _decay._dump_seen_list(sessions)
         meta["last_used_at"] = _now_iso()
         promoted = False
+        _admission_hold = None
         # 写回前复核合并（F-G4-1，2026-11-27）：传进来的 metadata
         # 可能是调用方早先读下的快照——后台整理线程在
         # _organize_turn_memories 开头读行、中间隔着模型调用才走到
@@ -3014,25 +3088,40 @@ class SQLiteStore:
                 # 记录（seen_*）照常写回，下次出现时再试晋升。
                 promoted_meta = dict(meta)
                 promoted_meta["decay_kind"] = _decay.DECAY_KIND_STABLE
-                try:
-                    _ledger.append_event(
-                        self.ledger_path,
-                        {"type": _ledger.LEDGER_EVENT_PROMOTE,
-                         "memory_id": memory_id, "key": memory_id,
-                         "text": text,
-                         "meta": promoted_meta},
-                        lock=self._ledger_lock,
-                    )
-                except Exception:
-                    logger.warning("晋升记账失败：本次不晋升（账本为准）。", exc_info=True)
+                # 环 1 闸（P3 补接线）：自动晋升也要带齐依据链——
+                # 断头、或无依据进受保护档 → 本次不晋升、挂待问
+                # （锁外统一挂，见函数尾）；出现记录照常写回，
+                # 依据补齐后下次出现再试，不丢计数。
+                _adm_reasons = self._promotion_admission_reasons(
+                    promoted_meta
+                )
+                if _adm_reasons is not None:
+                    _admission_hold = (promoted_meta, _adm_reasons)
                 else:
-                    meta["decay_kind"] = _decay.DECAY_KIND_STABLE
-                    promoted = True
+                    try:
+                        _ledger.append_event(
+                            self.ledger_path,
+                            {"type": _ledger.LEDGER_EVENT_PROMOTE,
+                             "memory_id": memory_id, "key": memory_id,
+                             "text": text,
+                             "meta": promoted_meta},
+                            lock=self._ledger_lock,
+                        )
+                    except Exception:
+                        logger.warning("晋升记账失败：本次不晋升（账本为准）。", exc_info=True)
+                    else:
+                        meta["decay_kind"] = _decay.DECAY_KIND_STABLE
+                        promoted = True
             self._conn.execute(
                 "UPDATE memories SET metadata_json=?, decay_kind=? WHERE id=?",
                 (json.dumps(meta, ensure_ascii=False), meta.get("decay_kind"), memory_id),
             )
             self._conn.commit()
+        if _admission_hold is not None:
+            self._queue_promotion_hold(
+                memory_id, text or "",
+                _admission_hold[0], _admission_hold[1],
+            )
         return promoted
 
     # 晋升聚合的相似门槛（2026-11-24）：余弦和内容二字组都要够高
@@ -7339,7 +7428,10 @@ class SQLiteStore:
             results = results[:top_k]
             seen = {r["text"] for r in results}
             # 账本兜底：不够 top_k 时翻账本原话按关键词找。
-            # 只找当前态的：被取代/删了的不补进来。
+            # 只找当前态的：被取代/删了/被隔离的都不补进来
+            # （隔离＝停用，兜底路同样不许漏风——letter42 评审
+            # P1，2026-12-03：此前元组漏了 QUARANTINED，隔离条目
+            # 会以账本原话形式从兜底路回到检索结果里）。
             if len(results) < top_k:
                 try:
                     state = self.ledger_state()
@@ -7349,6 +7441,7 @@ class SQLiteStore:
                         if key_states.get(rec.get("key")) in (
                             _ledger.LEDGER_STATE_SUPERSEDED,
                             _ledger.LEDGER_STATE_DELETED,
+                            _ledger.LEDGER_STATE_QUARANTINED,
                         ):
                             continue
                         events.append({
