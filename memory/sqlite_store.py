@@ -7009,7 +7009,6 @@ class SQLiteStore:
                         if key_states.get(rec.get("key")) in (
                             _ledger.LEDGER_STATE_SUPERSEDED,
                             _ledger.LEDGER_STATE_DELETED,
-                            _ledger.LEDGER_STATE_QUARANTINED,
                         ):
                             continue
                         events.append({
