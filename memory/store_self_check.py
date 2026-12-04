@@ -277,6 +277,23 @@ class _StoreSelfCheckAdapter:
         except Exception:
             return None
 
+    def fanout_map(self):
+        """每条记忆的下行扇出（坏种子根治，派生索引现算）：{id: 件数}。
+
+        SQLiteStore 的行 id 就是账本 key，两个命名空间同值，直接按
+        id 查扇出。自检第 9 项靠它加权抽样（越重要审得越勤）。
+        """
+        index = self._store.derivation_index()
+        return {
+            item["id"]: index.fanout(item["id"])
+            for item in self.get_all_items()
+            if item.get("id")
+        }
+
+    def audit_priority_list(self):
+        """审计优先名单（环 2/4）：进自检报告，给 BOOS 抽审过目。"""
+        return self._store.audit_priority()
+
 
 def build_self_check_adapter(store):
     """给一个记忆库建自检适配器。"""

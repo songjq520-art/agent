@@ -427,12 +427,40 @@ def _deterministic_sample(items, sample_size):
     return [ordered[(i * count) // sample_size] for i in range(sample_size)]
 
 
-def _check_model_sample(items, model_judge, sample_size):
+def _fanout_weighted_sample(items, sample_size, fanout_map):
+    """按下行扇出加权的确定性取样（坏种子根治，环 4）。
+
+    先按（扇出降序、id）排：样本前一半直接取排在最前面的——被下游
+    引用最多的事实每轮必审（越重要审得越勤）；后一半从剩下的里面
+    均匀跨步取，保底覆盖全库。同一份库跑两遍结果一致，可复核。
+    """
+    ordered = sorted(
+        items,
+        key=lambda e: (
+            -(fanout_map.get(str(e.get("id") or "")) or 0),
+            str(e.get("id") or ""),
+        ),
+    )
+    count = len(ordered)
+    if count <= sample_size:
+        return list(ordered)
+    head = sample_size // 2
+    picked = list(ordered[:head])
+    rest = ordered[head:]
+    tail_n = sample_size - head
+    picked += [rest[(i * len(rest)) // tail_n] for i in range(tail_n)]
+    return picked
+
+
+def _check_model_sample(items, model_judge, sample_size, fanout_map=None):
     """第 9 项：模型抽查。
     model_judge 为 None 时 skipped；否则确定性取样后逐条问
     model_judge(system_prompt, user_prompt)“内容准不准”，judge 返回
     {"accurate": bool, "evidence": str} 或 None（判不出来记 skipped，
     只记在 findings 里）。只报告、不自动改。
+    取样口径：adapter 给得出扇出图（fanout_map 里有正数）时按下行
+    扇出加权取样（坏种子根治：越重要审得越勤）；给不出时沿用按 id
+    均匀取的老口径，行为不变。
     抽到的全都判不出来时整项记 skipped（不是 pass——什么都没查成，
     不能写“通过”）；
     只要有一条判出来了，没发现不准的记 pass，发现不准的记 warn。"""
@@ -448,7 +476,10 @@ def _check_model_sample(items, model_judge, sample_size):
         return _item(
             name, "skipped", [{"reason": "库里没有记忆，没得抽。"}], []
         )
-    sampled = _deterministic_sample(items, sample_size)
+    if fanout_map and any((v or 0) > 0 for v in fanout_map.values()):
+        sampled = _fanout_weighted_sample(items, sample_size, fanout_map)
+    else:
+        sampled = _deterministic_sample(items, sample_size)
     findings = []
     for item in sampled:
         meta = item.get("metadata") or {}
@@ -638,6 +669,20 @@ def run_self_check(adapter, now=None, model_judge=None, sample_size=20,
     返回报告 dict（见模块 docstring）。同一份 adapter 状态跑两遍，
     除 generated_at 外报告完全一致。"""
     items = list(adapter.get_all_items() or [])
+    # 坏种子根治（环 2/4）：扇出图与审计优先名单都是 adapter 的可选
+    # 能力——有就用、没有（老适配器/测试假适配器）沿用老口径，不报错。
+    fanout_map = None
+    if hasattr(adapter, "fanout_map"):
+        try:
+            fanout_map = adapter.fanout_map()
+        except Exception:
+            fanout_map = None
+    audit_priority = []
+    if hasattr(adapter, "audit_priority_list"):
+        try:
+            audit_priority = adapter.audit_priority_list() or []
+        except Exception:
+            audit_priority = []
     # 最近 30 天被取代的记忆（账本 supersede 事件）：顶层单列，方便看。
     replaced_last_month = list(
         adapter.supersede_events_since(REPLACED_LOOKBACK_DAYS) or []
@@ -689,7 +734,9 @@ def run_self_check(adapter, now=None, model_judge=None, sample_size=20,
         6: _check_index(adapter),
         7: _check_promotion(adapter),
         8: _check_archive(items, adapter),
-        9: _check_model_sample(items, model_judge, sample_size),
+        9: _check_model_sample(
+            items, model_judge, sample_size, fanout_map=fanout_map
+        ),
         10: _check_core_usefulness(items, model_judge),
     }
     statuses = [entry["status"] for entry in report_items.values()]
@@ -723,5 +770,9 @@ def run_self_check(adapter, now=None, model_judge=None, sample_size=20,
         "replaced_last_month": replaced_last_month,
         "tagged_tone_memories": tagged_tone_memories,
         "organizing_budget": organizing_budget,
+        # 审计优先名单双呈报的体检报告一路（另一路是待问队列，
+        # 见 store.queue_audit_priority_questions）。适配器没有派生
+        # 信息时给空名单，不冒充。
+        "audit_priority": audit_priority,
         "summary": summary,
     }

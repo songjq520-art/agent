@@ -66,6 +66,14 @@ LEDGER_EVENT_SLOT = "slot"
 # valid_at/invalid_at、reason（作废理由）。resolve_state 只把它们
 # 折成 graph_edges 列表供建图重放，不改变任何记忆状态。
 LEDGER_EVENT_GRAPH_EDGE = "graph_edge"
+# 坏种子根治（2026-12-03）：隔离/解除隔离事件——发现可疑记忆时先
+# 可逆停用待查，不是删除（删除仍是独立的、须 BOOS 亲口的 delete
+# 事件，两者不互相冒充）。quarantine 带 key（或 memory_id）、reason、
+# actor，可选 batch（批量清理时标根 key）；release 解除隔离、恢复
+# 到隔离前的状态。resolve_state 按“最新状态赢”折叠，口径与
+# supersede/dormant 相同。
+LEDGER_EVENT_QUARANTINE = "quarantine"
+LEDGER_EVENT_RELEASE = "release"
 # 技能自动生成（2026-11-25，四件套第 4 块）：技能状态变更事件——
 # 提案/生成/补丁/试用/打回/转正/淘汰/恢复都记这一笔（事件形状：
 # action、skill_id、version、from_state/to_state、before_hash/
@@ -88,6 +96,8 @@ LEDGER_EVENT_TYPES = (
     LEDGER_EVENT_SLOT,
     LEDGER_EVENT_GRAPH_EDGE,
     LEDGER_EVENT_SKILL,
+    LEDGER_EVENT_QUARANTINE,
+    LEDGER_EVENT_RELEASE,
 )
 
 # 账本里的状态名（resolve_state 的 by_id 值里 "state" 字段的取值）。
@@ -95,6 +105,9 @@ LEDGER_STATE_CURRENT = "current"
 LEDGER_STATE_SUPERSEDED = "superseded"
 LEDGER_STATE_DORMANT = "dormant"
 LEDGER_STATE_DELETED = "deleted"
+# 隔离中：可逆停用（坏种子根治，2026-12-03）。检索/注入/浮现的排除
+# 口径与 deleted 一致，但它不是删除——release 事件随时可恢复。
+LEDGER_STATE_QUARANTINED = "quarantined"
 
 # 账本兜底关键词的命中线，和 mem0_store.KEYWORD_MIN_WEIGHT 同值（2）——
 # 账本里翻出来的和检索里关键词补充信号的标准一致，不各说各话。
@@ -305,6 +318,10 @@ def resolve_state(events, snapshot=None):
     id_to_key = {}
     inferences = {}
     last_touched = {}
+    # 隔离前的状态按 key 另记一份（坏种子根治）：quarantine/release
+    # 事件只带 key、不带 memory_id 时，by_id 那份记不上，release 恢复
+    # 就无据可依——按 key 记的这份才是恢复的依据，by_id 只是镜像。
+    quarantine_pre_states = {}
     seq_max = 0
     snapshot_seq = None
     if snapshot is not None:
@@ -342,6 +359,12 @@ def resolve_state(events, snapshot=None):
                     "text": event.get("text") or "",
                     "meta": dict(event.get("meta") or {}),
                     "seq": seq,
+                    # 派生来源（坏种子根治，2026-12-03）：add 事件的
+                    # 可选字段 derived_from——这条记忆是凭哪些父记忆
+                    # 来的。老事件没有这个字段，折叠时按 None 保留
+                    # （区分“老数据没记”与“新数据记了、是根节点”），
+                    # 派生索引构建时按根节点/未知处理，不回填。
+                    "derived_from": event.get("derived_from"),
                 }
             )
             if key:
@@ -363,6 +386,10 @@ def resolve_state(events, snapshot=None):
                         "status": event.get("status") or "pending",
                         "seq": seq,
                         "created_at": event.get("created_at") or "",
+                        # 依据指针（坏种子根治，2026-12-03）：这条推断
+                        # 凭的是哪几条记忆的 key——把原来只有自由文本
+                        # 的 evidence 补上可回指的 key 指针，文本保留。
+                        "basis_keys": list(event.get("basis_keys") or []),
                         # 部分确认（“差不多”“对了一半”）：只认了，没全认。
                         # 建档案时默认 False，确认那一笔事件带了 True 才变 True。
                         "partial": bool(event.get("partial")),
@@ -381,6 +408,8 @@ def resolve_state(events, snapshot=None):
                     ):
                         if event.get(field):
                             record[field] = event.get(field)
+                    if event.get("basis_keys"):
+                        record["basis_keys"] = list(event.get("basis_keys") or [])
                     record["seq"] = seq
         elif etype == LEDGER_EVENT_SUPERSEDE:
             old_id = event.get("supersedes_id")
@@ -433,6 +462,52 @@ def resolve_state(events, snapshot=None):
             delete_key = key or id_to_key.get(mem_id)
             if delete_key:
                 key_states[delete_key] = LEDGER_STATE_DELETED
+        elif etype == LEDGER_EVENT_QUARANTINE:
+            # 隔离（坏种子根治）：可逆停用，不是删除。隔离前的状态记
+            # 在 pre_state 里，release 时原样恢复——最新状态赢，口径
+            # 与 supersede/dormant 相同。pre_state 以 key 为准记一份
+            # （quarantine_pre_states），by_id 那份只是镜像：事件只带
+            # key 时镜像记不上，恢复不能因此丢了原状态。
+            q_key = key or id_to_key.get(mem_id)
+            if q_key and q_key not in quarantine_pre_states:
+                quarantine_pre_states[q_key] = (
+                    key_states.get(q_key) or LEDGER_STATE_CURRENT
+                )
+            if mem_id:
+                prev = by_id.get(mem_id) or {}
+                by_id[mem_id] = {
+                    "state": LEDGER_STATE_QUARANTINED,
+                    "pre_state": (
+                        quarantine_pre_states.get(q_key)
+                        or prev.get("state")
+                        or LEDGER_STATE_CURRENT
+                    ),
+                    "reason": event.get("reason") or "",
+                    "batch": event.get("batch"),
+                    "seq": seq,
+                }
+            if q_key:
+                key_states[q_key] = LEDGER_STATE_QUARANTINED
+                if mem_id:
+                    id_to_key[mem_id] = q_key
+        elif etype == LEDGER_EVENT_RELEASE:
+            # 解除隔离：恢复到隔离前的状态（按 key 记的 pre_state
+            # 优先，其次 by_id 镜像，都没记过按 current——隔离只对
+            # 活条目用，缺省即 current）。
+            r_key = key or id_to_key.get(mem_id)
+            restored = quarantine_pre_states.pop(r_key, None)
+            if restored is None and mem_id:
+                prev = by_id.get(mem_id) or {}
+                if prev.get("state") == LEDGER_STATE_QUARANTINED:
+                    restored = prev.get("pre_state") or LEDGER_STATE_CURRENT
+            if restored is None:
+                restored = LEDGER_STATE_CURRENT
+            if mem_id:
+                by_id[mem_id] = {"state": restored, "seq": seq}
+            if r_key:
+                key_states[r_key] = restored
+                if mem_id:
+                    id_to_key[mem_id] = r_key
         elif etype == LEDGER_EVENT_PROMOTE:
             if mem_id:
                 entry = by_id.setdefault(mem_id, {"state": LEDGER_STATE_CURRENT})
@@ -564,6 +639,7 @@ def project_and_filter(items, state, include_history=False):
         if ledger_state in (
             LEDGER_STATE_SUPERSEDED,
             LEDGER_STATE_DELETED,
+            LEDGER_STATE_QUARANTINED,
         ):
             if not include_history:
                 continue

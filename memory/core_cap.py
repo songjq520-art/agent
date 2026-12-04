@@ -61,7 +61,7 @@ CORE_DRAWERS = {
 
 # 账本里这两个状态的 key 不是活行（dormant 仍是活行：沉底只是
 # 衰减标记，行还在库里、还占座——和 SQLite 活行口径一致）。
-_LEDGER_DEAD_STATES = ("superseded", "deleted")
+_LEDGER_DEAD_STATES = ("superseded", "deleted", "quarantined")
 
 # PROMOTE 事件折分类字段时照常带的字段（PROMOTE 带完整 meta 快照，
 # 这些字段以最新一笔为准、但写 None 时不当真——快照里 None 多半
