@@ -1,0 +1,353 @@
+# channels/qq/adapter.py（QQ 门：官方 QQ Bot API 适配器）
+# 职责（门只干这三件事，规矩在门框层 channels/frame.py）：
+#   1. 连平台：拿 access_token → 问网关地址 → WebSocket 连接 →
+#      Identify 鉴权 → 按 Hello 给的间隔发心跳；
+#   2. 收：网关 Dispatch 的 C2C_MESSAGE_CREATE / GROUP_AT_MESSAGE_CREATE
+#      翻成内部 InboundMessage，交给门框（on_message 回调）；
+#   3. 发：OutboundMessage 按 REST 接口发回去（私聊 /v2/users/{openid}/
+#      messages，群聊 /v2/groups/{group_openid}/messages），被动回复
+#      带上原消息 id（msg_id）。
+# 断线重连：连接断了或收到 op 7 / op 9 时抛 ReconnectNeeded，
+# run() 按退避（1→2→4→…→60 秒封顶）重连；有 session 时优先
+# Resume（op 6）续会话，续不上再重新 Identify。
+# HTTP 和传输层都可注入：测试用假 HTTP + MockTransport 离线跑全链路。
+
+import logging
+import re
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+
+from channels.contract import Door
+from channels.message import InboundMessage
+from channels.qq.config import TOKEN_URL
+from channels.qq.transport import TransportClosed, WebSocketTransport
+
+logger = logging.getLogger("channels.qq")
+
+# 网关 opcode（官方协议）：
+OP_DISPATCH = 0
+OP_HEARTBEAT = 1
+OP_IDENTIFY = 2
+OP_RESUME = 6
+OP_RECONNECT = 7
+OP_INVALID_SESSION = 9
+OP_HELLO = 10
+OP_HEARTBEAT_ACK = 11
+
+# intent：群聊 + 私聊事件（GROUP_AND_C2C_EVENT，第 25 位）。
+INTENT_GROUP_AND_C2C = 1 << 25
+
+EVENT_C2C = "C2C_MESSAGE_CREATE"
+EVENT_GROUP = "GROUP_AT_MESSAGE_CREATE"
+EVENT_READY = "READY"
+
+# 群聊正文里 @机器人 的标记（<@!xxxxx>），翻成内部消息时去掉。
+_MENTION_RE = re.compile(r"<@!?\w+>")
+
+
+class ReconnectNeeded(Exception):
+    """当前连接不能用了，需要重连（run() 捕获后按退避重连）。"""
+
+
+class QQDoor(Door):
+    """QQ 门：万能适配器契约（channels/contract.py）的第一个实现。"""
+
+    name = "qq"
+    # 本轮只支持文本；QQ 官方有文件/图片上传接口，媒体二期再接，
+    # 接之前 capabilities 如实写 False（契约规矩）。
+    capabilities = {"text": True, "media": False}
+
+    def __init__(self, config, http=None, transport_factory=None,
+                 clock=None, on_message=None):
+        super().__init__()
+        self._config = config
+        self._http = http  # None 时延迟导入 requests
+        self._transport_factory = transport_factory or WebSocketTransport
+        self._clock = clock or time.monotonic
+        if on_message is not None:
+            self.on_message = on_message  # 回调：门框的 receive(door, inbound)
+        self._stop_event = None
+        self._thread = None
+        self._transport = None
+        self._access_token = None
+        self._token_expires_at = 0.0
+        self._session_id = None
+        self._last_seq = None
+        self._heartbeat_interval = 45.0
+        self._last_heartbeat_at = 0.0
+
+    # ---------- HTTP ----------
+
+    def _requests(self):
+        if self._http is None:
+            import requests
+
+            self._http = requests
+        return self._http
+
+    def _auth_headers(self):
+        return {
+            "Authorization": f"QQBot {self.fetch_access_token()}",
+            "Content-Type": "application/json",
+        }
+
+    def fetch_access_token(self):
+        """拿 access_token（缓存到过期前；官方接口 bots.qq.com）。"""
+        now = time.time()
+        if self._access_token and now < self._token_expires_at - 60:
+            return self._access_token
+        self._config.require_credentials()
+        resp = self._requests().post(
+            TOKEN_URL,
+            json={
+                "appId": self._config.app_id,
+                "clientSecret": self._config.app_secret,
+            },
+            timeout=15,
+        )
+        data = resp.json()
+        token = data.get("access_token")
+        if not token:
+            raise RuntimeError(f"QQ 门拿 access_token 失败：{data}")
+        self._access_token = token
+        self._token_expires_at = now + int(data.get("expires_in", 7200))
+        return token
+
+    def fetch_gateway_url(self):
+        resp = self._requests().get(
+            f"{self._config.api_base}/gateway",
+            headers=self._auth_headers(),
+            timeout=15,
+        )
+        data = resp.json()
+        url = data.get("url")
+        if not url:
+            raise RuntimeError(f"QQ 门拿网关地址失败：{data}")
+        return url
+
+    # ---------- 连接与协议 ----------
+
+    def connect(self):
+        """连上网关（真正的鉴权在收到 Hello 后由 process_one 完成）。"""
+        url = self.fetch_gateway_url()
+        self._transport = self._transport_factory()
+        self._transport.connect(url)
+        logger.info("QQ 门已连接网关：%s", url)
+
+    def _send_identify(self):
+        self._transport.send_json({
+            "op": OP_IDENTIFY,
+            "d": {
+                "token": f"QQBot {self.fetch_access_token()}",
+                "intents": INTENT_GROUP_AND_C2C,
+                "shard": [0, 1],
+                "properties": {"$os": "linux", "$device": "shier"},
+            },
+        })
+
+    def _send_resume(self):
+        self._transport.send_json({
+            "op": OP_RESUME,
+            "d": {
+                "token": f"QQBot {self.fetch_access_token()}",
+                "session_id": self._session_id,
+                "seq": self._last_seq,
+            },
+        })
+
+    def maybe_heartbeat(self):
+        """到点了就发心跳（run 循环里反复调；测试可直接调）。"""
+        if self._transport is None:
+            return
+        now = self._clock()
+        if now - self._last_heartbeat_at >= self._heartbeat_interval:
+            self._transport.send_json({"op": OP_HEARTBEAT, "d": self._last_seq})
+            self._last_heartbeat_at = now
+
+    def process_one(self):
+        """读一帧并处理。返回 True 表示读到了帧；连接断开抛
+        TransportClosed，服务端要求重连抛 ReconnectNeeded。"""
+        payload = self._transport.recv_json()
+        op = payload.get("op")
+        if op == OP_HELLO:
+            interval_ms = payload.get("d", {}).get("heartbeat_interval", 45000)
+            self._heartbeat_interval = interval_ms / 1000.0
+            self._last_heartbeat_at = self._clock()
+            if self._session_id:
+                self._send_resume()
+            else:
+                self._send_identify()
+        elif op == OP_DISPATCH:
+            self._last_seq = payload.get("s", self._last_seq)
+            self._handle_dispatch(payload.get("t", ""), payload.get("d", {}))
+        elif op == OP_HEARTBEAT:
+            self._last_heartbeat_at = 0.0  # 服务端催心跳：下次 maybe 立刻发
+            self.maybe_heartbeat()
+        elif op == OP_HEARTBEAT_ACK:
+            pass
+        elif op == OP_RECONNECT:
+            raise ReconnectNeeded("服务端要求重连（op 7）")
+        elif op == OP_INVALID_SESSION:
+            self._session_id = None
+            self._last_seq = None
+            raise ReconnectNeeded("会话失效（op 9），重连后重新 Identify")
+        return True
+
+    def _handle_dispatch(self, event_type, d):
+        if event_type == EVENT_READY:
+            self._session_id = d.get("session_id")
+            logger.info("QQ 门会话已建立：%s", self._session_id)
+            return
+        if event_type not in (EVENT_C2C, EVENT_GROUP):
+            return
+        inbound = self._to_inbound(event_type, d)
+        if inbound is not None:
+            self._emit(inbound)
+
+    def _to_inbound(self, event_type, d):
+        author = d.get("author", {}) or {}
+        text = _MENTION_RE.sub("", d.get("content", "") or "").strip()
+        msg_time = d.get("timestamp") or datetime.now(timezone.utc).isoformat()
+        if event_type == EVENT_C2C:
+            sender = author.get("user_openid", "")
+            return InboundMessage(
+                id=uuid.uuid4().hex,
+                source="qq/c2c",
+                type="shier.message.received",
+                time=msg_time,
+                channel=self.name,
+                chat_type="c2c",
+                sender_id=sender,
+                target_id=sender,
+                text=text,
+                platform_msg_id=d.get("id", ""),
+                raw=d,
+            )
+        sender = author.get("member_openid", "")
+        group_openid = d.get("group_openid", "")
+        return InboundMessage(
+            id=uuid.uuid4().hex,
+            source="qq/group",
+            type="shier.message.received",
+            time=msg_time,
+            channel=self.name,
+            chat_type="group",
+            sender_id=sender,
+            target_id=group_openid,
+            text=text,
+            platform_msg_id=d.get("id", ""),
+            raw=d,
+        )
+
+    # ---------- 发消息（REST） ----------
+
+    def send(self, outbound):
+        """把 OutboundMessage 按 QQ 的 REST 接口发出去。"""
+        if outbound.chat_type == "group":
+            url = (
+                f"{self._config.api_base}/v2/groups/"
+                f"{outbound.target_id}/messages"
+            )
+        else:
+            url = (
+                f"{self._config.api_base}/v2/users/"
+                f"{outbound.target_id}/messages"
+            )
+        body = {"content": outbound.text, "msg_type": 0}
+        if outbound.reply_to_msg_id:
+            body["msg_id"] = outbound.reply_to_msg_id
+        resp = self._requests().post(
+            url, json=body, headers=self._auth_headers(), timeout=15
+        )
+        data = resp.json() if resp.content else {}
+        if getattr(resp, "status_code", 200) >= 300:
+            raise RuntimeError(f"QQ 门发消息失败（{resp.status_code}）：{data}")
+        return data
+
+    # ---------- 契约：start / stop / health ----------
+
+    def start(self):
+        """非阻塞启动：自己起线程跑 run()（断线重连在 run 里）。"""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self.run,
+            kwargs={"stop_event": self._stop_event},
+            name="channel-qq",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self):
+        if self._stop_event is not None:
+            self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+        self._close_transport()
+
+    def health(self):
+        connected = self._transport is not None
+        session = self._session_id is not None
+        running = self._thread is not None and self._thread.is_alive()
+        if session:
+            detail = "已连接且会话已建立"
+        elif connected:
+            detail = "已连接网关，等待会话建立"
+        elif running:
+            detail = "未连接（重连中或启动中）"
+        else:
+            detail = "未启动"
+        return {
+            "door": self.name,
+            "ok": session,
+            "connected": connected,
+            "session": session,
+            "detail": detail,
+        }
+
+    # ---------- 主循环（断线重连） ----------
+
+    def run(self, stop_event=None, max_backoff=60.0):
+        """常驻循环：连接 → 收帧/心跳 → 断了按退避重连，直到 stop_event。
+
+        recv 用短超时轮询，这样既能按时发心跳，也能及时响应停止。
+        真实 websockets 的 recv 超时抛 TimeoutError，按“没帧”处理。
+        """
+        backoff = 1.0
+        while stop_event is None or not stop_event.is_set():
+            try:
+                if self._transport is None:
+                    self.connect()
+                self.process_one()
+                self.maybe_heartbeat()
+                backoff = 1.0
+            except TransportClosed:
+                logger.warning("QQ 门连接断开，%.0f 秒后重连", backoff)
+                self._close_transport()
+                if not self._sleep(backoff, stop_event):
+                    break
+                backoff = min(backoff * 2, max_backoff)
+            except ReconnectNeeded as exc:
+                logger.warning("QQ 门重连：%s", exc)
+                self._close_transport()
+                if not self._sleep(backoff, stop_event):
+                    break
+                backoff = min(backoff * 2, max_backoff)
+
+    def _close_transport(self):
+        if self._transport is not None:
+            try:
+                self._transport.close()
+            finally:
+                self._transport = None
+
+    @staticmethod
+    def _sleep(seconds, stop_event):
+        if stop_event is None:
+            time.sleep(seconds)
+            return True
+        return not stop_event.wait(seconds)

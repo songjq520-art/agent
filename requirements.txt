@@ -30,3 +30,7 @@ sentence-transformers==6.2.0
 torch==2.15.0+cpu
 transformers==5.22.2
 huggingface-hub==2.4.0
+
+# websockets：渠道层 QQ 门的 WebSocket 网关客户端（channels/qq/transport.py，
+# 2026-12-04 加；15.0.1 已在本机 venv 实测装好并跑通渠道测试）。
+websockets==15.0.1
