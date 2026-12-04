@@ -90,6 +90,13 @@
 #     或默认值），不要在别处写死；默认仍是 127.0.0.1，不开放局域网。
 #   - 身份验证还没做，预留了 authenticator 钩子（见 make_handler）；
 #     以后开放局域网/手机访问时，先接上校验，再把 host 改成 0.0.0.0。
+#   - 渠道层（channels/，万能接口）：main() 里按总开关
+#     SHIER_CHANNELS_ENABLED（缺省关）接线（见 start_channels）：
+#     handler 走 ChatState.ask，也就是 run_question 那条现成通路，
+#     不另起对话入口。关着时服务行为和没有渠道层时一模一样，
+#     /api/status 里也没有 channels 键；开了之后 /api/status 多一个
+#     "channels" 键报每扇门的健康，缺凭据的门标 not_configured、
+#     缺席不报错，服务照常启动。
 
 import argparse
 import ipaddress
@@ -347,6 +354,10 @@ class ChatState:
         self._search_service = search_service
         # 全文记录存储（38 号）：不传时第一次用才建，测试时传假的进来。
         self._transcript_store = transcript_store
+        # 渠道层（channels/）：start_channels() 接线成功后挂在这里
+        # （ChannelService），没接线/总开关关时为 None；status() 据此
+        # 决定要不要在返回里带 channels 健康，None 时不带、行为不变。
+        self.channel_service = None
         # _lock（并发锁）：服务用 ThreadingHTTPServer，每个请求一个线程。
         # 没有这把锁，两个 /api/chat 同时跑会互相污染历史（你问你的、他答他的，
         # 追加顺序乱掉），还可能同时通过预算检查、多记一笔费用。
@@ -677,10 +688,13 @@ class ChatState:
         （汇率见 config.USD_CNY_RATE）。老键 monthly_budget_usd /
         total_cost_usd / remaining_usd 保留兼容：remaining_usd 现在是
         工具账本剩下的预算（$5 减工具账本），不是总数剩下的。
+        渠道层接了线时（state.channel_service 非 None）多一个
+        "channels" 键：每扇门一份健康（缺凭据的门 status 为
+        not_configured）；没接线时没有这个键，返回和以前一模一样。
         """
         with self._lock:
             summary = self.tracker.budget_summary_cny()
-            return {
+            result = {
                 "model_status": get_model_status(),
                 "monthly_budget_usd": MONTHLY_BUDGET_USD,
                 "total_cost_usd": round(self.tracker.total_cost_usd, 6),
@@ -695,6 +709,9 @@ class ChatState:
                 "unknown_cost": bool(self.tracker.unknown_cost),
                 "memory_enabled": self.memory_store is not None,
             }
+            if self.channel_service is not None:
+                result["channels"] = self.channel_service.health()
+            return result
 
     def ask(self, prompt):
         """问一句话，返回给页面展示的字典。
@@ -2148,6 +2165,62 @@ def create_server(config=None, budget_tracker=None, authenticator=None, memory_s
     return ThreadingHTTPServer((config.host, config.port), handler), state
 
 
+def start_channels(state, environ=None, pairing_path=None,
+                   qq_http=None, qq_transport_factory=None):
+    """渠道层接线（2026-12-04）：按总开关把 ChannelService 组装好、
+    挂到 state.channel_service 上并启动，返回 ChannelService 或 None。
+
+    - 总开关 SHIER_CHANNELS_ENABLED 缺省关：关着时返回 None、
+      state 不动，服务行为和没有渠道层时一模一样——这是部署
+      安全垫：先部署、开关关着，等 BOOS 建好 QQ 机器人号再开。
+    - 开了但某扇门没配凭据：那扇门以 not_configured 占位缺席
+      （channels/service.py 的 build_doors），服务照常启动，
+      /api/status 的 channels 里如实标注，不崩、不刷错误日志。
+    - handler 走 ChatState.ask：它内部就是 run_question 那条路
+      （预算、历史、记忆、工具循环都是同一套），渠道层不另起
+      对话入口。ask 出异常时在这一层兜住：记日志、回一句答不上来，
+      不让一扇门的收发线程被一轮失败带死。
+    - 组装/启动出任何异常只记日志、返回 None，绝不拦服务启动。
+    environ / pairing_path / qq_* 是测试注入点，生产不传。
+    """
+    from channels.service import (
+        ChannelService,
+        build_handler,
+        channels_enabled,
+    )
+
+    env = os.environ if environ is None else environ
+    if not channels_enabled(env):
+        return None
+    try:
+        def _ask(text):
+            try:
+                outcome = state.ask(text)
+            except Exception:
+                logger.warning("渠道消息问主服务失败。", exc_info=True)
+                return "十二这会儿答不上来，稍后再试。"
+            return outcome.get("reply") or ""
+
+        kwargs = {
+            "environ": env,
+            "qq_http": qq_http,
+            "qq_transport_factory": qq_transport_factory,
+        }
+        if pairing_path is not None:
+            kwargs["pairing_path"] = pairing_path
+        service, _pairing = ChannelService.from_env(
+            build_handler(_ask), **kwargs
+        )
+        state.channel_service = service
+        service.start()
+        logger.info("渠道层已启动：%s", list(service.health()))
+        return service
+    except Exception:
+        logger.warning("渠道层启动失败：本次不带渠道层运行。", exc_info=True)
+        state.channel_service = None
+        return None
+
+
 def _default_network_probe():
     """轻量连通性探针（错过补跑用）：能连上任一常用 HTTPS 端点
     就算有网。只判连通、不发业务请求；全失败才算离线。判官的
@@ -3031,6 +3104,12 @@ def main(argv=None):
     timer_service, mcp_manager = start_tool_services(memory_store)
     if timer_service is not None:
         print("定时器服务已启动。", flush=True)
+    # 渠道层（2026-12-04）：总开关 SHIER_CHANNELS_ENABLED 缺省关——
+    # 关着时 start_channels 返回 None、什么都不发生；开了才组装门
+    # 并启动，缺凭据的门以 not_configured 缺席（见 start_channels）。
+    channel_service = start_channels(_state)
+    if channel_service is not None:
+        print("渠道层已启动（总开关 SHIER_CHANNELS_ENABLED 已开）。", flush=True)
     print(f"本地网页入口已启动：http://{config.host}:{config.port}", flush=True)
     print("在浏览器打开上面的地址就能对话，按 Ctrl+C 停止服务。", flush=True)
     try:
@@ -3071,6 +3150,12 @@ def main(argv=None):
             mcp_manager.shutdown()
         except Exception:
             logger.warning("停 MCP 接入失败。", exc_info=True)
+    # 渠道层关机：停掉各扇门（断连接、收线程）；没接线时跳过。
+    if channel_service is not None:
+        try:
+            channel_service.stop()
+        except Exception:
+            logger.warning("停渠道层失败。", exc_info=True)
     return 0
 
 

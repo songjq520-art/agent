@@ -5,18 +5,123 @@
 # handler（问主服务一句话）由常驻服务在启动时做出来传进来：
 # run_question 需要一整套上下文（预算、历史、记忆库），渠道层
 # 不自己碰，免得和 web/server.py 各起一套（见 build_handler）。
+#
+# 真服务接线口径（2026-12-04 第二轮）：
+#   - 总开关 SHIER_CHANNELS_ENABLED（缺省关）：关着时真服务根本
+#     不组装渠道层，行为和没有渠道层时一模一样（见
+#     web/server.py 的 start_channels）；
+#   - 开关开了才按环境组装门（build_doors）：配齐凭据的是真门；
+#     缺凭据的门不硬启、不报错，用 NotConfiguredDoor 占位——
+#     start/stop 是空操作，health() 如实报 not_configured，
+#     状态页上一眼能看出“这扇门还没配”，服务照常跑。
 
 import logging
+import os
 from pathlib import Path
 
+from channels.contract import Door
 from channels.frame import ChannelFrame
 from channels.pairing import PairingStore
 from channels.qq.adapter import QQDoor
 from channels.qq.config import QQConfig
+from channels.webhook.adapter import WebhookDoor
+from channels.webhook.config import WebhookConfig
 
 logger = logging.getLogger("channels.service")
 
 DEFAULT_PAIRING_PATH = Path("data/channels/pairing.json")
+
+# 总开关认这些值（不分大小写）；没设或别的值一律算关。
+_CHANNELS_ON_VALUES = ("1", "true", "yes", "on")
+
+
+def channels_enabled(environ=None):
+    """渠道层总开关开没开：环境变量 SHIER_CHANNELS_ENABLED，缺省关。"""
+    env = os.environ if environ is None else environ
+    return env.get("SHIER_CHANNELS_ENABLED", "").strip().lower() in (
+        _CHANNELS_ON_VALUES
+    )
+
+
+class NotConfiguredDoor(Door):
+    """缺席的门：凭据没配齐时占位用。
+
+    它按契约实现（start/stop/send/health 都有），但不连任何平台：
+    start/stop 是空操作，send 直接报错（门框不会往一扇没启动的门
+    发消息，真发了也是配置出问题、应该当场暴露），health() 返回
+    {"configured": False, "status": "not_configured", ...}，
+    让状态页和体检能如实标注，而不是让整层装不上、服务起不来。
+    """
+
+    capabilities = {"text": False, "media": False}
+
+    def __init__(self, name, detail):
+        super().__init__()
+        self.name = name
+        self._detail = detail
+
+    def start(self):
+        return None
+
+    def stop(self):
+        return None
+
+    def send(self, outbound):
+        raise RuntimeError(f"{self.name} 门未配置，无法发消息：{self._detail}")
+
+    def health(self):
+        return {
+            "door": self.name,
+            "ok": False,
+            "configured": False,
+            "status": "not_configured",
+            "detail": self._detail,
+        }
+
+
+def build_doors(environ=None, qq_http=None, qq_transport_factory=None):
+    """按环境配置组装门列表（顺序固定：qq、webhook）。
+
+    每扇门的判定只看它自己的配置齐不齐：
+      - QQ：SHIER_QQ_APP_ID / SHIER_QQ_APP_SECRET 都有（或
+        SHIER_QQ_CONFIG 指向的本地文件里有）→ 真门；缺 → 占位门。
+      - Webhook：配了回调地址 SHIER_WEBHOOK_CALLBACK_URL → 真门
+        （没有回调地址回复发不出去，等于没配）；缺 → 占位门。
+    qq_http / qq_transport_factory 是测试注入点（离线假件），
+    生产不传、走真实传输。
+    """
+    env = os.environ if environ is None else environ
+    doors = []
+
+    qq_config = QQConfig.from_env(env)
+    if qq_config.app_id and qq_config.app_secret:
+        doors.append(
+            QQDoor(
+                qq_config,
+                http=qq_http,
+                transport_factory=qq_transport_factory,
+            )
+        )
+    else:
+        doors.append(
+            NotConfiguredDoor(
+                "qq",
+                "未配置凭据（SHIER_QQ_APP_ID / SHIER_QQ_APP_SECRET），本门缺席",
+            )
+        )
+
+    webhook_config = WebhookConfig.from_env(env)
+    if webhook_config.callback_url:
+        doors.append(WebhookDoor(webhook_config))
+    else:
+        doors.append(
+            NotConfiguredDoor(
+                "webhook",
+                "未配置回调地址（SHIER_WEBHOOK_CALLBACK_URL），本门缺席",
+            )
+        )
+
+    return doors
 
 
 def build_handler(run_question_callable):
@@ -38,6 +143,9 @@ class ChannelService:
 
     def __init__(self, frame, doors):
         self._frame = frame
+        # pairing（白名单/配对存储）：build() 时挂上，管理侧批准
+        # 配对码、预置 BOOS 时要够得着它；直接 new 构造时为 None。
+        self.pairing = None
         self._doors = []
         for door in doors:
             self._doors.append(frame.attach(door))
@@ -46,7 +154,23 @@ class ChannelService:
     def build(cls, handler, doors, pairing_path=DEFAULT_PAIRING_PATH):
         pairing = PairingStore(pairing_path)
         frame = ChannelFrame(pairing, handler)
-        return cls(frame, doors), pairing
+        service = cls(frame, doors)
+        service.pairing = pairing
+        return service, pairing
+
+    @classmethod
+    def from_env(cls, handler, environ=None,
+                 pairing_path=DEFAULT_PAIRING_PATH,
+                 qq_http=None, qq_transport_factory=None):
+        """按环境配置组装（真服务接线走这里）：门由 build_doors
+        按各自配置决定真门/占位门。返回值和 build 一样是
+        (service, pairing)。"""
+        doors = build_doors(
+            environ,
+            qq_http=qq_http,
+            qq_transport_factory=qq_transport_factory,
+        )
+        return cls.build(handler, doors, pairing_path=pairing_path)
 
     @classmethod
     def with_qq(cls, handler, pairing_path=DEFAULT_PAIRING_PATH,
