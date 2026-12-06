@@ -685,7 +685,7 @@ def _run_deepseek_with_tools(prompt, original_prompt, model_prompt, provider,
                              search_service=None, resume_task=None,
                              pending_tool_result=None, user_declined=False,
                              confirm_callback=None, messages=None,
-                             matter_scope=None):
+                             matter_scope=None, channel=None):
     """DeepSeek 走工具循环的那条路（只给 run_question 用）。
 
     参数 messages：本轮之前的对话历史（29 号）：新任务时传进循环，
@@ -719,7 +719,7 @@ def _run_deepseek_with_tools(prompt, original_prompt, model_prompt, provider,
     else:
         outcome = loop.run(
             model_prompt, goal=original_prompt, history=messages,
-            matter_scope=matter_scope,
+            matter_scope=matter_scope, channel=channel,
         )
     while outcome["mode"] == "waiting_approval":
         if confirm_callback is None:
@@ -766,7 +766,7 @@ def _run_deepseek_with_tools(prompt, original_prompt, model_prompt, provider,
     }
 
 
-def run_question(prompt, task_type="question", budget_tracker=None, messages=None, memory_store=None, summary_store=None, tool_gateway=None, task_store=None, search_service=None, resume_task=None, pending_tool_result=None, user_declined=False, original_prompt=None, confirm_callback=None, turn_id=None, matter_scope=None, memory_retrieved=False, route_text=None):
+def run_question(prompt, task_type="question", budget_tracker=None, messages=None, memory_store=None, summary_store=None, tool_gateway=None, task_store=None, search_service=None, resume_task=None, pending_tool_result=None, user_declined=False, original_prompt=None, confirm_callback=None, turn_id=None, matter_scope=None, memory_retrieved=False, route_text=None, channel=None):
     """跑一次普通问答任务（最简单的运行示例）.
 
     参数 prompt：用户的问题；task_type：任务类型，默认 "question"。
@@ -1028,6 +1028,9 @@ def run_question(prompt, task_type="question", budget_tracker=None, messages=Non
                         # 按事确认（2026-12-06）：事项作用域（一般是
                         # 对话 id）传进工具循环，见 tools/matter_approval.py。
                         matter_scope=matter_scope,
+                        # A6b：渠道名（None=网页/命令行）传进工具循环，
+                        # 系统提示第 14 条只在网页生效。
+                        channel=channel,
                     )
             if tools_outcome["mode"] == "waiting_approval":
                 return {

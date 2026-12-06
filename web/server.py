@@ -1244,6 +1244,13 @@ class ChatState:
                             else None
                         )
                     ),
+                    # A6b：渠道名顺着会话键传下去——系统提示里第 14
+                    # 条（逐步报进度）只在网页（channel=None）生效。
+                    channel=(
+                        conversation_key.split(":", 1)[0]
+                        if conversation_key
+                        else None
+                    ),
                 )
             # run_question 里量的时间（调模型、读摘要）并进本轮的计时。
             for _name, _ms in (outcome.get("timings") or {}).items():
@@ -1593,7 +1600,36 @@ class ChatState:
                 )
             return waiting
 
-    def resolve_approval(self, task_id, approval_id, decision):
+    def resolve_approval(self, task_id, approval_id, decision,
+                         conversation_key=None):
+        """resolve_approval 入口：渠道调用传 conversation_key 时，
+        先把活跃会话切到那条键再恢复（A3，2026-12-06）——恢复那轮
+        的历史/收尾必须落在原会话里，不能串进网页会话；网页调用
+        不传键，行为和以前一模一样。"""
+        if conversation_key is None:
+            return self._resolve_approval_impl(task_id, approval_id, decision)
+        with self._lock:
+            previous_key = self._active_key
+            self._activate_key(conversation_key)
+            try:
+                return self._resolve_approval_impl(
+                    task_id, approval_id, decision
+                )
+            finally:
+                self._active_key = previous_key
+
+    def _channel_name_locked(self):
+        """当前活跃会话的渠道名（网页会话返回 None）。
+
+        系统提示的渠道差异（A6b：第 14 条逐步报进度只限网页）
+        靠它往下传：键的第一段就是渠道名（qq:dm:... / webhook:...），
+        网页键（web:...）一律算 None。
+        """
+        if self._is_web_active():
+            return None
+        return self._active_key.split(":", 1)[0] or None
+
+    def _resolve_approval_impl(self, task_id, approval_id, decision):
         """处理 BOOS 对一张确认卡的决定（确认执行 / 取消），再把停住的那轮跑完。
 
         参数 decision："confirm"（确认执行）或 "cancel"（取消）。
@@ -1650,6 +1686,7 @@ class ChatState:
                         user_declined=True,
                         original_prompt=goal,
                         turn_id=turn_id,
+                        channel=self._channel_name_locked(),
                     )
             else:  # 确认执行了
                 with bound_memory_store(self.memory_store):
@@ -1666,6 +1703,7 @@ class ChatState:
                         pending_tool_result=resolved["result"],
                         original_prompt=goal,
                         turn_id=turn_id,
+                        channel=self._channel_name_locked(),
                     )
             # 第 0 步地基：恢复这轮调模型的时间并进计时，再传给收尾一起记；
             # 停在下一张确认卡上时也记一条日志（第 0 步留的小缺口）。
@@ -2682,14 +2720,78 @@ def start_channels(state, environ=None, pairing_path=None,
             for p in _ask_params.values()
         )
 
+        # A3（2026-12-06）：渠道确认出口的挂起表——conversation_key
+        # -> needs_approval。ask 停在确认卡上时记在这里，用户下一
+        # 条消息先在这里对表：确认/取消走 resolve_approval 恢复，
+        # 其他内容清挂起、按新消息走。按会话键存，A 的卡只能被
+        # A 的应答处理，跨会话批不到。只存内存：服务重启后挂起
+        # 消失，任务本身还在任务存储里（网页端仍可处理），渠道侧
+        # 重新发一遍即可，不误批、不丢任务。
+        _pending_approvals = {}
+        try:
+            _resolve_params = inspect.signature(
+                state.resolve_approval
+            ).parameters
+        except (TypeError, ValueError, AttributeError):
+            _resolve_params = {}
+        _resolve_accepts_key = "conversation_key" in _resolve_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD
+            for p in _resolve_params.values()
+        )
+
+        def _resolve_pending(key, pending, decision):
+            """把用户对挂起卡的决定送进 resolve_approval 并翻成人话。
+
+            返回要发给用户的文本；恢复后又停在下一张卡上时，返回
+            dict（新卡的确认提示 + 新挂起），由门框取 text 发送。
+            """
+            from channels.approval import format_approval_prompt
+
+            kwargs = {}
+            if _resolve_accepts_key:
+                kwargs["conversation_key"] = key
+            result = state.resolve_approval(
+                pending.get("task_id"),
+                pending.get("approval_id"),
+                decision,
+                **kwargs,
+            )
+            if not result.get("ok"):
+                return f"这张确认卡没处理成：{result.get('reason') or '未知原因'}"
+            next_card = result.get("needs_approval")
+            if next_card:
+                # 又停在下一张卡上：接着挂起、接着问，不许沉默。
+                _pending_approvals[key] = next_card
+                return {
+                    "text": format_approval_prompt(next_card),
+                    "needs_approval": next_card,
+                }
+            return result.get("reply") or ""
+
         def _ask(text, inbound=None):
+            from channels.approval import (
+                classify_approval_reply,
+                format_approval_prompt,
+            )
+
+            key = None
+            if inbound is not None and _ask_accepts_identity:
+                key = key_for_inbound(inbound)
             try:
-                if inbound is not None and _ask_accepts_identity:
+                if key is not None and key in _pending_approvals:
+                    verdict = classify_approval_reply(text)
+                    if verdict is not None:
+                        pending = _pending_approvals.pop(key)
+                        return _resolve_pending(key, pending, verdict)
+                    # 不是应答：挂起作废，这条按新消息处理（卡本身
+                    # 还留在任务存储里，不会真执行掉）。
+                    _pending_approvals.pop(key, None)
+                if key is not None:
                     # A1：渠道身份一路传下去——会话按渠道/人分键，
                     # 不许在这里退化成全局一条历史。
                     outcome = state.ask(
                         text,
-                        conversation_key=key_for_inbound(inbound),
+                        conversation_key=key,
                         inbound=inbound,
                     )
                 else:
@@ -2697,6 +2799,18 @@ def start_channels(state, environ=None, pairing_path=None,
             except Exception:
                 logger.warning("渠道消息问主服务失败。", exc_info=True)
                 return "十二这会儿答不上来，稍后再试。"
+            if not isinstance(outcome, dict):
+                return outcome or ""
+            needs = outcome.get("needs_approval")
+            if needs:
+                # A3：停在确认卡上——不再把空 reply 吞成沉默，
+                # 按会话键挂起，并把确认提示发给用户。
+                if key is not None:
+                    _pending_approvals[key] = needs
+                return {
+                    "text": format_approval_prompt(needs),
+                    "needs_approval": needs,
+                }
             return outcome.get("reply") or ""
 
         kwargs = {

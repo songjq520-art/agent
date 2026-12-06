@@ -46,6 +46,85 @@ EVENT_READY = "READY"
 # 群聊正文里 @机器人 的标记（<@!xxxxx>），翻成内部消息时去掉。
 _MENTION_RE = re.compile(r"<@!?\w+>")
 
+# 分条阈值（A6c，2026-12-06）：一条 QQ 消息最多发这么多字，超了
+# 分条顺序发。QQ 官方文本消息的硬上限远大于此（数千字量级），
+# 1000 字是聊天机器人业界常用的分条量级——手机上一屏能读完、
+# 不刷屏，也给围栏补全（关/开各一行）留了余量。
+QQ_SPLIT_LIMIT_CHARS = 1000
+
+_SENTENCE_ENDS = "。！？；"
+
+
+def _fence_state_after(text, in_fence, opener):
+    """扫一遍 text 里的围栏行，返回扫完后的 (in_fence, opener)。"""
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            if in_fence:
+                in_fence, opener = False, None
+            else:
+                in_fence, opener = True, stripped
+    return in_fence, opener
+
+
+def split_qq_message(text, limit=QQ_SPLIT_LIMIT_CHARS):
+    """把长文本切成 ≤limit 的若干条（A6c）。
+
+    切点优先级：段落/换行 > 句末 > 硬切。代码围栏不能切坏：切点
+    落在围栏里时，前一条末尾补一行 ``` 闭合、后一条开头重开
+    围栏（带原语言标记）。短文本原样一条返回。
+    """
+    text = text or ""
+    if len(text) <= limit:
+        return [text]
+    parts = []
+    rest = text
+    in_fence = False
+    opener = None
+    while len(rest) > limit:
+        window = rest[:limit]
+        # 候选切点：(content_end, resume_start)。换行候选取窗口里
+        # 最后一个换行符所在的整段连续换行（段落分隔 \n\n 也在
+        # 里面），整段被切点吞掉、分条之间不再补分隔符。
+        nl_cand = None
+        nl = window.rfind("\n")
+        if nl > 0:
+            start = nl
+            while start > 0 and window[start - 1] == "\n":
+                start -= 1
+            end = nl + 1
+            while end < len(window) and window[end] == "\n":
+                end += 1
+            if start > 0:
+                nl_cand = (start, end)
+        sent = max(window.rfind(c) for c in _SENTENCE_ENDS)
+        sent_cand = (sent + 1, sent + 1) if sent > 0 else None
+        # 优先级：段落/换行切点够长（≥半条）时优先用它——分隔符
+        # 被切点整段吞掉，分条按原分隔符拼回去与原文等价；不够
+        # 长时才用句末切点（句末后的半句留在下一条里、顺序不乱）。
+        if nl_cand is not None and nl_cand[0] >= limit // 2:
+            content_end, resume = nl_cand
+        elif sent_cand is not None:
+            content_end, resume = sent_cand
+        elif nl_cand is not None:
+            content_end, resume = nl_cand
+        else:
+            content_end, resume = limit, limit
+        part = rest[:content_end]
+        now_in_fence, now_opener = _fence_state_after(part, in_fence, opener)
+        if now_in_fence:
+            # 切点在围栏里：本条补闭合，下一条重开围栏。
+            part = part + "\n```"
+            rest = now_opener + "\n" + rest[resume:]
+            in_fence, opener = False, None
+        else:
+            rest = rest[resume:]
+            in_fence, opener = now_in_fence, now_opener
+        parts.append(part)
+    if rest:
+        parts.append(rest)
+    return parts
+
 
 class ReconnectNeeded(Exception):
     """当前连接不能用了，需要重连（run() 捕获后按退避重连）。"""
@@ -244,7 +323,13 @@ class QQDoor(Door):
     # ---------- 发消息（REST） ----------
 
     def send(self, outbound):
-        """把 OutboundMessage 按 QQ 的 REST 接口发出去。"""
+        """把 OutboundMessage 按 QQ 的 REST 接口发出去。
+
+        长文本先分条（split_qq_message，A6c）再顺序发：被动回复
+        的 msg_id 每条都带同一个（现行实现就是同一 msg_id 可多次
+        被动回复，不改成主动消息——主动消息有条数限制）。
+        返回最后一条的响应数据。
+        """
         if outbound.chat_type == "group":
             url = (
                 f"{self._config.api_base}/v2/groups/"
@@ -255,15 +340,19 @@ class QQDoor(Door):
                 f"{self._config.api_base}/v2/users/"
                 f"{outbound.target_id}/messages"
             )
-        body = {"content": outbound.text, "msg_type": 0}
-        if outbound.reply_to_msg_id:
-            body["msg_id"] = outbound.reply_to_msg_id
-        resp = self._requests().post(
-            url, json=body, headers=self._auth_headers(), timeout=15
-        )
-        data = resp.json() if resp.content else {}
-        if getattr(resp, "status_code", 200) >= 300:
-            raise RuntimeError(f"QQ 门发消息失败（{resp.status_code}）：{data}")
+        data = {}
+        for part in split_qq_message(outbound.text):
+            body = {"content": part, "msg_type": 0}
+            if outbound.reply_to_msg_id:
+                body["msg_id"] = outbound.reply_to_msg_id
+            resp = self._requests().post(
+                url, json=body, headers=self._auth_headers(), timeout=15
+            )
+            data = resp.json() if resp.content else {}
+            if getattr(resp, "status_code", 200) >= 300:
+                raise RuntimeError(
+                    f"QQ 门发消息失败（{resp.status_code}）：{data}"
+                )
         return data
 
     # ---------- 契约：start / stop / health ----------

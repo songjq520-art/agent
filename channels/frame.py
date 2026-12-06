@@ -7,8 +7,13 @@
 # InboundMessage、把 OutboundMessage 按平台规矩发出去。门不查名单、
 # 不调主服务——那些都是门框的事，这样加新平台时不会各写一套规矩。
 #
-# handler 签名：handler(inbound: InboundMessage) -> str | None
+# handler 签名：handler(inbound: InboundMessage) -> str | dict | None
 #   返回要回复的文本；返回 None 或空串表示这条不回。
+#   dict 形（A3，2026-12-06）：{"text": 要发的文本, "needs_approval":
+#   {...}}——主服务停在确认卡上时，渠道确认出口把提示文本放在
+#   text 里发给用户（不再是空回复被吞掉的沉默）；门框只认 text，
+#   needs_approval 的挂起/恢复由接线层（web/server.py 的 _ask）
+#   按 conversation_key 自己管。
 
 import logging
 
@@ -78,6 +83,8 @@ class ChannelFrame:
             return RESULT_PAIRING
 
         reply = self._handler(inbound)
+        if isinstance(reply, dict):
+            reply = reply.get("text")
         if reply:
             door.send(
                 OutboundMessage(
