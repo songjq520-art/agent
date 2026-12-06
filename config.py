@@ -66,8 +66,12 @@ MODEL_CONFIG = {
         "price_cached_input_per_1m": 0.15,  # 每百万缓存输入 Token $0.15
     },
     "deepseek": {
-        "model": "deepseek-flash",  # DeepSeek V4.1 Flash，第一任主控，默认模型
-        "enabled": True,  # 已启用，第一任主控
+        # DeepSeek V4.1 Flash：Provider 没指定模型时的兜底默认。
+        # 注意别误读成「聊天默认走 Flash」——聊天主路由由
+        # tools/model_router.py 按难易分：难问题走下面的
+        # deepseek-v4-pro、日常才走 Flash，生产多数轮次实际用 Pro。
+        "model": "deepseek-flash",
+        "enabled": True,  # 已启用
         "base_url": "https://api.deepseek.com",  # DeepSeek 官方地址（OpenAI 兼容格式）
         # 以下价格是 DeepSeek 闲时（Off-peak）价
         # （2026-11-06 核实，以 DeepSeek 官方定价页为准）。

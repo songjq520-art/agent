@@ -403,8 +403,12 @@ class QQDoor(Door):
     def run(self, stop_event=None, max_backoff=60.0):
         """常驻循环：连接 → 收帧/心跳 → 断了按退避重连，直到 stop_event。
 
-        recv 用短超时轮询，这样既能按时发心跳，也能及时响应停止。
-        真实 websockets 的 recv 超时抛 TimeoutError，按“没帧”处理。
+        如实说明（A+B 第 5 包对齐，2026-12-06）：legacy 的
+        WebSocketTransport.recv() 是无超时的阻塞调用——没有短超时
+        轮询这回事，一帧没到就一直等到帧来或连接断开（断开抛
+        TransportClosed 才走下面的重连）。心跳靠每帧处理完顺带
+        检查（maybe_heartbeat），所以长时间没帧时心跳发送和
+        stop_event 的响应都会等到下一帧或断线，别按「轮询」理解。
         """
         backoff = 1.0
         while stop_event is None or not stop_event.is_set():

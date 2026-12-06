@@ -1,8 +1,9 @@
 # requirements.txt（Python 依赖清单）
 # 版本是钉死的（==），不要只改数字就升级：这些库还在快速变，
 # 换一个版本号就可能改行为（试跑已经碰到过字段名不存在、接口报错的情况）。
-# 升级 = 先在试跑目录重新跑一遍测试，通过了再改这里，
-# 再改 memory/sqlite_store.py 里对应的版本号常量。
+# 升级 = 先在试跑目录重新跑一遍测试，通过了再改这里。
+# （注：版本号只以这份清单为准，代码里没有对应的版本号常量，
+# 别去 sqlite_store.py 里找——A+B 第 5 包对齐，2026-12-06。）
 # torch 要走 CPU 专用源：torch==2.15.0+cpu 这个带 +cpu 的版本不在普通 PyPI 上，
 # 只能从 PyTorch 自己的 CPU 源下载，所以下面加了 --extra-index-url。
 # 安装命令还是同一句：pip install -r requirements.txt（不用加别的参数）。
@@ -40,3 +41,20 @@ websockets==15.0.1
 # 包同导入名、不可共存：只许装这一个，别再装官方 botpy（官方已
 # 停更）。2.4.0 已在本机 venv（Python 3.12）实测装好并跑通回环测试。
 qq-botpy-sdk==2.4.0
+
+# google-auth：网盘备份的服务账号认证（memory/drive_backup.py
+# 懒加载 from google.auth.transport.requests / google.oauth2 用，
+# A+B 第 5 包补声明，2026-12-06）。版本号按笔记本生产实际装的
+# 2.63.1 钉。
+google-auth==2.63.1
+
+# chinese-calendar：中国节假日/调休（tools/calc_tool.py 的 CN
+# 工作日/交易日计算用，导入名 chinese_calendar；缺了它节假日
+# 功能静默关，A+B 第 5 包补声明）。1.12.1 是当前稳定版，
+# 2026-12-06 在本机 venv 装好并实测 calc_tool 节假日恢复。
+chinese-calendar==1.12.1
+
+# numpy：memory/sqlite_store.py 直接 import（向量运算），以前靠
+# sentence-transformers 的传递依赖带进来，A+B 第 5 包补成直接
+# 声明，免得上游哪天不带了就静默炸。
+numpy>=2.0

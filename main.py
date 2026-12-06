@@ -13,6 +13,7 @@
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import re
 import sys
 import uuid
@@ -51,7 +52,16 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
     handlers=[
-        logging.FileHandler(LOG_DIR / "agent.log", encoding="utf-8"),
+        # 轮转（A+B 第 5 包·杂项 6）：以前是普通 FileHandler，日志
+        # 只涨不收。单文件上限 5MB、保留 5 份（共约 30MB 上限）——
+        # 常驻服务一天的量远到不了 5MB，这个上限只防异常刷屏把
+        # 磁盘吃满；文件名和格式不变，旧日志变 agent.log.1 起。
+        RotatingFileHandler(
+            LOG_DIR / "agent.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=5,
+            encoding="utf-8",
+        ),
         logging.StreamHandler(sys.stdout),
     ],
 )

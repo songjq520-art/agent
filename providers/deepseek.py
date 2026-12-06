@@ -39,10 +39,33 @@
 # 换模型时的字段差异（2026-11-11 核实）：Kimi 的思考字段也是
 #   reasoning_content，不是 reasoning；见下面的 PROVIDER_THINKING_FIELDS。
 
+import logging
+import time
+
 import requests
 
 import accounting
 from config import MAX_OUTPUT_TOKENS, MODEL_CONFIG
+
+logger = logging.getLogger(__name__)
+
+# 聊天路重试口径（A+B 第 5 包·杂项 1，2026-12-06）：单个模型一次
+# 调用最多尝试 _CHAT_MAX_ATTEMPTS 次（首发 + 2 次重试），只对网络
+# 异常和 5xx 重试（4xx 是请求本身的问题，重试没用）；退避短递增
+# （第 n 次重试前睡 _RETRY_BACKOFF_SECONDS × n 秒）。满血模型重试
+# 耗尽后的降级（→ flash 再试一轮）在 chat_messages /
+# chat_with_tools 里接，见 ProviderUnavailableError。
+_CHAT_MAX_ATTEMPTS = 3
+_RETRY_BACKOFF_SECONDS = 0.5
+
+
+class ProviderUnavailableError(RuntimeError):
+    """服务商不可用：重试耗尽仍连不上 / 持续 5xx。
+
+    是 RuntimeError 的子类，老调用方按 RuntimeError 接不受影响；
+    调用方也可以单独接它，把「服务商不可用」和「请求本身有问题」
+    （4xx 等，仍抛普通 RuntimeError）区分开。聊天主路靠它触发
+    满血 → flash 的降级兜底。"""
 
 
 # 各模型思考/推理字段对照表：换模型时只改这里，不改循环逻辑。
@@ -90,6 +113,38 @@ class DeepSeekProvider:
             self.price_input = cfg["price_input_per_1m"]
             self.price_output = cfg["price_output_per_1m"]
             self.price_cached_input = cfg["price_cached_input_per_1m"]
+
+    def _post_with_retry(self, url, headers, payload):
+        """发一次 POST（带有限重试），返回 raise_for_status 过的响应。
+
+        重试口径见文件头 _CHAT_MAX_ATTEMPTS：网络异常（连接/超时）
+        和 5xx 重试，4xx 立刻按老口径抛 RuntimeError
+        （"DeepSeek API 调用失败：…"），不重试；重试耗尽抛
+        ProviderUnavailableError，调用方据此降级。
+        记账纪律：失败的尝试不产生 usage、也不记账——记账只发生在
+        拿到成功响应之后（chat_messages / chat_with_tools 的解析
+        段），所以重试既不会把账记重，也不会记漏。
+        """
+        last_exc = None
+        for attempt in range(_CHAT_MAX_ATTEMPTS):
+            try:
+                response = requests.post(url, headers=headers, json=payload, timeout=60)
+                response.raise_for_status()
+                return response
+            except requests.HTTPError as exc:
+                status = getattr(exc.response, "status_code", None)
+                if not (isinstance(status, int) and status >= 500):
+                    raise RuntimeError(f"DeepSeek API 调用失败：{exc}") from exc
+                last_exc = exc
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                last_exc = exc
+            except requests.RequestException as exc:
+                raise RuntimeError(f"DeepSeek API 调用失败：{exc}") from exc
+            if attempt < _CHAT_MAX_ATTEMPTS - 1:
+                time.sleep(_RETRY_BACKOFF_SECONDS * (attempt + 1))
+        raise ProviderUnavailableError(
+            f"DeepSeek 服务商不可用：重试 {_CHAT_MAX_ATTEMPTS} 次仍失败：{last_exc}"
+        ) from last_exc
 
     def chat(self, prompt, ledger="chat", task_id=None, trace_id=None, thinking=None,
              purpose="日常", caller="", temperature=None):
@@ -247,12 +302,27 @@ class DeepSeekProvider:
             # 以前一模一样；传了才透传——追问改写（tools/followup_rewrite）
             # 传 0，要的是确定性改写、不要发挥。
             payload["temperature"] = temperature
+        # 发请求：先过有限重试（_post_with_retry）；满血模型重试耗尽
+        # （服务商不可用）时降级 flash 再试一轮——路由（难→Pro、
+        # 易→Flash）在 tools/model_router.py 定的是首选模型，服务商
+        # 挂了的降级兜底在本层做，不把路由逻辑抄两份。降级后价格
+        # 换成 Flash 的、effective_model 跟着改，下面的记账按实际
+        # 用的模型走，只记成功的这一笔。
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=60)
-            response.raise_for_status()
-        except requests.RequestException as exc:
-            # 网络或接口报错时，直接把错误抛出去，不返回假回答。
-            raise RuntimeError(f"DeepSeek API 调用失败：{exc}") from exc
+            response = self._post_with_retry(url, headers, payload)
+        except ProviderUnavailableError:
+            if effective_model != cfg["model_pro"]:
+                raise
+            logger.warning(
+                "DeepSeek 满血模型 %s 不可用，降级 %s 再试一轮。",
+                effective_model, cfg["model"],
+            )
+            effective_model = cfg["model"]
+            price_input = cfg["price_input_per_1m"]
+            price_output = cfg["price_output_per_1m"]
+            price_cached_input = cfg["price_cached_input_per_1m"]
+            payload = dict(payload, model=effective_model)
+            response = self._post_with_retry(url, headers, payload)
 
         data = response.json()
 
@@ -493,11 +563,23 @@ class DeepSeekProvider:
             # 思考开关放请求体顶层（DeepSeek 官方写法）。
             fields["thinking_field"]: {"type": thinking},
         }
+        # 发请求：有限重试 + 满血不可用时降级 flash 再试一轮
+        # （口径同 chat_messages）。attempt_model 是本轮实际用的
+        # 模型，下面的记账和返回值都按它走。
+        attempt_model = self.model
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=60)
-            response.raise_for_status()
-        except requests.RequestException as exc:
-            raise RuntimeError(f"DeepSeek API 调用失败：{exc}") from exc
+            response = self._post_with_retry(url, headers, payload)
+        except ProviderUnavailableError:
+            cfg = MODEL_CONFIG["deepseek"]
+            if attempt_model != cfg["model_pro"]:
+                raise
+            logger.warning(
+                "DeepSeek 满血模型 %s 不可用，降级 %s 再试一轮。",
+                attempt_model, cfg["model"],
+            )
+            attempt_model = cfg["model"]
+            payload = dict(payload, model=attempt_model)
+            response = self._post_with_retry(url, headers, payload)
 
         data = response.json()
 
@@ -518,15 +600,26 @@ class DeepSeekProvider:
         usage = data.get("usage")
         cost_usd = None
         eff_caller = caller or "deepseek.chat_with_tools"
+        # 价格按实际用的模型取（降级到 Flash 时用 Flash 的价；
+        # attempt_model == self.model 时与 self.price_* 同值）。
+        _cfg = MODEL_CONFIG["deepseek"]
+        if attempt_model == _cfg["model_pro"]:
+            price_input = _cfg["price_input_per_1m_pro"]
+            price_output = _cfg["price_output_per_1m_pro"]
+            price_cached_input = _cfg["price_cached_input_per_1m_pro"]
+        else:
+            price_input = _cfg["price_input_per_1m"]
+            price_output = _cfg["price_output_per_1m"]
+            price_cached_input = _cfg["price_cached_input_per_1m"]
         if not usage:
             # 成本未知也要在持久账本留一笔 unknown 行（同 chat_messages）。
             if self.budget_tracker is not None:
                 self.budget_tracker.mark_unknown_cost(
-                    provider="deepseek", model=self.model,
+                    provider="deepseek", model=attempt_model,
                     purpose=purpose, caller=eff_caller)
             else:
                 accounting.record_call(
-                    provider="deepseek", model=self.model,
+                    provider="deepseek", model=attempt_model,
                     cost_usd=None, purpose=purpose, caller=eff_caller,
                     ledger_book=ledger, task_id=task_id or "",
                     trace_id=trace_id or "", status="unknown_cost")
@@ -537,14 +630,14 @@ class DeepSeekProvider:
             cached_tokens = details.get("cached_tokens", 0) or 0
             cached_tokens = min(cached_tokens, prompt_tokens)
             cost_usd = (
-                (prompt_tokens - cached_tokens) / 1_000_000 * self.price_input
-                + cached_tokens / 1_000_000 * self.price_cached_input
-                + completion_tokens / 1_000_000 * self.price_output
+                (prompt_tokens - cached_tokens) / 1_000_000 * price_input
+                + cached_tokens / 1_000_000 * price_cached_input
+                + completion_tokens / 1_000_000 * price_output
             )
             if self.budget_tracker is not None:
                 self.budget_tracker.add_cost(
                     cost_usd,
-                    model=self.model,
+                    model=attempt_model,
                     ledger=ledger,
                     task_id=task_id,
                     trace_id=trace_id,
@@ -556,7 +649,7 @@ class DeepSeekProvider:
             else:
                 # 没带 tracker：直接写持久账本（同 chat_messages）。
                 accounting.record_call(
-                    provider="deepseek", model=self.model,
+                    provider="deepseek", model=attempt_model,
                     cost_usd=cost_usd, usage=usage, purpose=purpose,
                     caller=eff_caller, ledger_book=ledger,
                     task_id=task_id or "", trace_id=trace_id or "")
@@ -567,5 +660,5 @@ class DeepSeekProvider:
             "reasoning_content": reasoning_content,
             "usage": usage,
             "cost_usd": cost_usd,
-            "model": self.model,
+            "model": attempt_model,
         }

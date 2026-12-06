@@ -717,6 +717,9 @@ class SQLiteStore:
             logger.warning("写序号播种失败：本次不播种。", exc_info=True)
         self._embedder = None
         self._embedder_failed = False
+        # embedder 加载锁：懒加载与启动预热（start_embedder_warmup）
+        # 可能同时想加载，靠这把锁 + 双重检查保证只加载一次。
+        self._embedder_lock = threading.Lock()
         self._seen_turn_ids = set()
         self._turn_receipts = {}
         self._last_context_ids = []
@@ -772,6 +775,58 @@ class SQLiteStore:
 
     # ---------- 向量（本地 bge，带缓存） ----------
 
+    def _ensure_embedder(self):
+        """确保本地 embedding 模型已加载（线程安全、双重检查）。
+
+        加载成功返回 True；失败置 _embedder_failed 并返回 False
+        （日志只在这里记一次，调用方按无向量兜底）。懒加载
+        （_embed_text）和启动预热（start_embedder_warmup）共用
+        这一条路，不许各写一份加载逻辑。"""
+        if self._embedder is not None:
+            return True
+        if self._embedder_failed:
+            return False
+        with self._embedder_lock:
+            if self._embedder is not None:
+                return True
+            if self._embedder_failed:
+                return False
+            try:
+                from sentence_transformers import SentenceTransformer
+
+                # 本地加载，不碰 Hub：这台电脑离线也能从缓存起模型；
+                # 不加 local_files_only 时，新版 transformers 会去 Hub 查
+                # chat template，断网时一次次重试、拖几分钟。
+                self._embedder = SentenceTransformer(
+                    EMBEDDING_MODEL, local_files_only=True
+                )
+                return True
+            except Exception:
+                logger.warning(
+                    "本地向量模型起不来：本次只存文字、不存向量。", exc_info=True
+                )
+                self._embedder_failed = True
+                return False
+
+    def start_embedder_warmup(self):
+        """启动预热（A+B 第 5 包·杂项 2，2026-12-06）：起后台守护
+        线程提前加载 embedding 模型，免得冷启动首轮检索干等
+        21–25 秒（以前首次查询才懒加载）。
+
+        不阻塞调用方：线程慢慢加载，加载完之前查询走原懒加载
+        （_ensure_embedder 带锁双重检查，不会重复加载）。失败
+        只置失败标记 + 记日志，不抛错、不拦启动。已加载或已
+        失败时返回 None（不起新线程）；起了线程返回线程对象。"""
+        if self._embedder is not None or self._embedder_failed:
+            return None
+        thread = threading.Thread(
+            target=self._ensure_embedder,
+            name="embedder-warmup",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
     def _embed_text(self, text):
         """给一句话算向量：先查缓存（key=sha256(text)），没有再调本地模型。
 
@@ -789,15 +844,8 @@ class SQLiteStore:
         if self._embedder_failed:
             return None
         try:
-            if self._embedder is None:
-                from sentence_transformers import SentenceTransformer
-
-                # 本地加载，不碰 Hub：这台电脑离线也能从缓存起模型；
-                # 不加 local_files_only 时，新版 transformers 会去 Hub 查
-                # chat template，断网时一次次重试、拖几分钟。
-                self._embedder = SentenceTransformer(
-                    EMBEDDING_MODEL, local_files_only=True
-                )
+            if not self._ensure_embedder():
+                return None
             import numpy as np
 
             vec = self._embedder.encode(

@@ -36,6 +36,7 @@
 import hashlib
 import json
 import os
+import threading
 from pathlib import Path
 
 from memory.keywords import _extract_keywords, _keyword_weight
@@ -206,11 +207,78 @@ def repair_ledger(path):
     return {"repaired": True, "dropped": dropped}
 
 
+# append 序号缓存（A+B 第 5 包·杂项 5，2026-12-06）：以前每次
+# append 都全量读账本、逐行解析取 max seq，账本越长越慢。改成
+# 进程内缓存 last_seq：首次全量读一遍校准，之后 append 只写一行
+# 并递增。缓存按 (last_seq, 文件字节数）记——每次取号前先 stat
+# 文件，字节数和缓存对不上（外部写入方改过、repair/compact 重写
+# 过、别的进程写过）就重新全量校准，不靠旧缓存撞号；字节数恰好
+# 相同但内容被换掉的病态情况不在此列（账本写入方都是 append 或
+# 整文件替换，字节数必变）。多进程同时写同一本账时，各进程靠
+# 字节数自检在下一次 append 前校准；同一时刻的并发写仍靠调用方
+# 原有的锁口径（如 sqlite_store 的 _ledger_lock），本缓存不改它。
+_LAST_SEQ_CACHE = {}
+_LAST_SEQ_CACHE_LOCK = threading.Lock()
+# append 串行锁：「取号 + 写行」必须是原子段，否则两个线程会取到
+# 同一个 seq。调用方传了自己的锁也再过这把（获取顺序恒为
+# 调用方锁 → 本锁；本锁是叶子锁，持锁期间不获取任何别的锁）。
+_APPEND_LOCK = threading.Lock()
+
+
+def _scan_last_seq(path):
+    """全量读一遍账本取最大 seq（校准用；口径和老的 append 一致：
+    解析不出的行跳过、只认整数 seq）。"""
+    lines, _truncated = _read_lines(path)
+    last_seq = 0
+    for line in lines:
+        try:
+            parsed = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        parsed_seq = parsed.get("seq") if isinstance(parsed, dict) else None
+        if isinstance(parsed_seq, int) and not isinstance(parsed_seq, bool):
+            last_seq = max(last_seq, parsed_seq)
+    return last_seq
+
+
+def _cached_last_seq(path):
+    """取账本当前最大 seq：缓存的文件字节数与现状一致才用缓存，
+    不一致就全量校准并刷新缓存。"""
+    key = str(path)
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        size = -1
+    with _LAST_SEQ_CACHE_LOCK:
+        entry = _LAST_SEQ_CACHE.get(key)
+    if entry is not None and entry[1] == size:
+        return entry[0]
+    last_seq = _scan_last_seq(path)
+    with _LAST_SEQ_CACHE_LOCK:
+        _LAST_SEQ_CACHE[key] = (last_seq, size)
+    return last_seq
+
+
+def _note_appended(path, seq):
+    """append 成功后刷新缓存（seq 取大、字节数按写完后的文件重 stat）。"""
+    key = str(path)
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return
+    with _LAST_SEQ_CACHE_LOCK:
+        entry = _LAST_SEQ_CACHE.get(key)
+        base = entry[0] if entry is not None else 0
+        _LAST_SEQ_CACHE[key] = (max(base, seq), size)
+
+
 def append_event(path, event, lock=None, seq=None):
     """往账本追加一个事件（原子写：写完 + 刷盘才算数）。
 
-    event 里不用带 seq：这里按账本最后一行的 seq + 1 自动编，调用方
-    只填 type 和业务字段（memory_id / text / meta / 原因）。
+    event 里不用带 seq：这里按账本当前最大 seq + 1 自动编（最大
+    seq 走进程内缓存，见 _cached_last_seq；缓存与文件对不上时
+    先全量校准），调用方只填 type 和业务字段（memory_id /
+    text / meta / 原因）。
     seq 只有恢复（restore_from_backup）时才显式传——备份里的事件按
     原序号写回来，顺序和序号空间都不变；平时别传，自动编才不会撞号。
     type 不在 LEDGER_EVENT_TYPES 里时抛 ValueError——账本里不许出现
@@ -228,30 +296,30 @@ def append_event(path, event, lock=None, seq=None):
     path.parent.mkdir(parents=True, exist_ok=True)
 
     def _do_append():
-        lines, _truncated = _read_lines(path)
-        last_seq = 0
-        for line in lines:
-            try:
-                parsed = json.loads(line)
-            except (ValueError, TypeError):
-                continue
-            parsed_seq = parsed.get("seq") if isinstance(parsed, dict) else None
-            if isinstance(parsed_seq, int) and not isinstance(parsed_seq, bool):
-                last_seq = max(last_seq, parsed_seq)
         record = dict(event)
-        record["seq"] = seq if seq is not None else last_seq + 1
+        if seq is not None:
+            record["seq"] = seq
+        else:
+            # 序号从进程内缓存取（见 _cached_last_seq）：缓存与
+            # 文件对不上时它自己会先全量校准，不再每次全量读。
+            record["seq"] = _cached_last_seq(path) + 1
         record.setdefault("ts", _now_iso())
         line = json.dumps(record, ensure_ascii=False)
         with open(path, "a", encoding="utf-8") as fh:
             fh.write(line + "\n")
             fh.flush()
             os.fsync(fh.fileno())
+        _note_appended(path, record["seq"])
         return record
+
+    def _append_serialized():
+        with _APPEND_LOCK:
+            return _do_append()
 
     if lock is not None:
         with lock:
-            return _do_append()
-    return _do_append()
+            return _append_serialized()
+    return _append_serialized()
 
 
 def resolve_state(events, snapshot=None):

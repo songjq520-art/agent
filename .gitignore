@@ -70,3 +70,12 @@ memory/*.sqlite3*
 
 # 十二自备份的本地 zip（memory/drive_backup.py 生成，只在本机和网盘）
 memory/backups/
+
+# 运行时数据目录（本地运行数据，不上传；A+B 第 5 包补洞，2026-12-06）
+data/
+
+# 影子日志（整理员影子跑的本地痕迹，不上传；同上补洞）
+memory/shadow_journal/
+
+# 技能草稿区（未转正的技能草稿，只在本地，不上传；同上补洞）
+skill_drafts/

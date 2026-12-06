@@ -3666,6 +3666,13 @@ def main(argv=None):
             memory_store.ensure_outbox_started()
         except Exception:
             logger.warning("启动后台 outbox 失败：重启后待存的轮次要等第一次聊天才恢复。", exc_info=True)
+        # 嵌入模型预热（A+B 第 5 包·杂项 2）：后台线程提前加载
+        # bge 模型，免得冷启动首轮检索等 21–25 秒；加载完之前
+        # 查询走原懒加载、不阻塞启动，失败只记日志。
+        try:
+            memory_store.start_embedder_warmup()
+        except Exception:
+            logger.warning("嵌入模型预热没启动起来：首轮检索走懒加载。", exc_info=True)
     # 对话摘要：常驻服务启动时建一个 ConversationSummaryStore（只建一次），
     # 每轮后历史超上限就总结压缩、记一笔最近对话，开新对话/停服务时总结保存。
     # 建不好时不带摘要运行，服务照常启动。
