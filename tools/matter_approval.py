@@ -1,15 +1,23 @@
 # tools/matter_approval.py（按事确认：事项级批准的登记与判定）
 # 作用：BOOS 2026-12-06 拍板的新规矩——确认从「按步确认」改成
 #   「按事确认」（和十一一样）：
-#   - BOOS 在当前对话里对一件事/一个方案明确点头后，这件事范围内的
-#     后续步骤（尤其只读探测）直接做，不再逐步重复确认；
+#   - BOOS 对一件事/一个方案明确点头后，这件事在这一轮内的后续
+#     步骤（尤其只读探测）直接做，不再逐步重复确认；批准只顶一轮，
+#     这轮结束即失效，下一轮重新确认（2026-12-06 BOOS 追加拍板）；
 #   - 只有四种情况才单独再确认一次：超出已批准范围、写/删围栏外
 #     文件、不可逆动作、对外发送/花钱/下承诺；
 #   - 拿不准是否在已批准范围内：按「在范围内」执行，事后汇报写明。
 # 实现口径：
-#   - 批准按「事项作用域」（matter_scope）存：一件对话一个作用域
-#     （网页/QQ 走对话 id，见 web/server.py 的接线；没传作用域时
-#     网关退回用 task_id，就是「这一轮任务内有效」）。
+#   - 批准只顶一轮（BOOS 2026-12-06 追加拍板，取代初版「同一段
+#     对话内有效」）：一轮＝一次任务执行（一次 run_question 跑完
+#     一个任务的完整过程，含停在确认卡上等点卡、点完恢复续跑）。
+#     批准按「本轮作用域」（matter_scope）存：对话 id 只作隔离键
+#     的一部分，后面必须绑上本轮的 task_id（见 round_scope 和
+#     tools/agent_loop.py 的接线）——新任务＝新一轮＝新作用域，
+#     天然没有旧批准可用。任务一结束（正常完成、异常失败）循环
+#     就把本轮批准撤掉（revoke）；服务重启时启动流程把残留批准
+#     全部清掉（clear_all，见 web/server.py main），不许上一轮的
+#     批准在重启后还活着。
 #   - 批准的产生点：BOOS 点了一张确认卡并执行成功（网关
 #     resolve_approval 里登记，见 tools/tool_gateway.py）。点卡就是
 #     他对「这件事」点头的实锤；聊天里对方案的点头由模型按系统
@@ -208,6 +216,58 @@ class MatterApprovalStore:
             return None
         with self._lock:
             return self._load().get(str(scope))
+
+    def revoke(self, scope):
+        """撤掉一个作用域的批准（本轮任务结束时调用）。
+
+        批准只顶一轮：任务正常完成或异常失败，循环都调这里把本轮
+        批准清掉，下一轮重新确认。没有这条记录时什么都不做；写盘
+        失败不抛错（批准文件下次读时大不了多一条旧记录，但旧记录
+        的作用域绑着已结束的 task_id，新任务的作用域对不上，
+        不会被误用）。"""
+        if not scope:
+            return
+        with self._lock:
+            data = self._load()
+            if str(scope) not in data:
+                return
+            del data[str(scope)]
+            try:
+                self.file_path.parent.mkdir(parents=True, exist_ok=True)
+                self.file_path.write_text(
+                    json.dumps(data, ensure_ascii=False, indent=1),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+
+    def clear_all(self):
+        """清掉全部批准记录，返回清掉的条数。
+
+        服务启动时调用：上一轮的批准不许在服务重启后残留。写盘
+        失败时返回 0 并把内存里读到的条数当没清（调用方只记日志，
+        不拦启动）。"""
+        with self._lock:
+            data = self._load()
+            count = len(data)
+            if count == 0:
+                return 0
+            try:
+                self.file_path.parent.mkdir(parents=True, exist_ok=True)
+                self.file_path.write_text("{}", encoding="utf-8")
+            except OSError:
+                return 0
+            return count
+
+
+def round_scope(base_scope, task_id):
+    """把外部作用域（对话 id 等隔离键）绑到本轮任务上，得到本轮
+    作用域。批准只顶一轮的落点在这里：新任务的 task_id 不同，
+    作用域就不同，上一轮的批准在新一轮天然查不到。base_scope
+    为空时只用 task_id 兜底。"""
+    if base_scope:
+        return f"{base_scope}:task:{task_id}"
+    return f"task:{task_id}"
 
 
 def default_store_path():

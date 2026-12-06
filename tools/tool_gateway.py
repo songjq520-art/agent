@@ -36,12 +36,15 @@
 #       ok/failed = 执行完了、结果也存好了。
 # 按事确认（2026-12-06，BOOS 拍板，取代原来的逐步确认口径）：
 #       BOOS 点一张卡并执行成功后，网关按卡上的事项作用域
-#       （matter_scope，一般是对话 id）登记一条事项批准；同一
-#       作用域内后续要确认的调用不再逐步建卡，直接执行并标
-#       matter_grant——只有四种例外（超范围、写/删围栏外、
-#       不可逆、对外发送/花钱/下承诺）才照旧建卡，判定在
-#       tools/matter_approval.py。拿不准算不算范围内时按
-#       在范围内执行，事后由循环提醒模型在汇报里写明。
+#       （matter_scope）登记一条事项批准；同一作用域内后续要确认
+#       的调用不再逐步建卡，直接执行并标 matter_grant——只有四种
+#       例外（超范围、写/删围栏外、不可逆、对外发送/花钱/下承诺）
+#       才照旧建卡，判定在 tools/matter_approval.py。拿不准算不算
+#       范围内时按在范围内执行，事后由循环提醒模型在汇报里写明。
+#       批准只顶一轮（BOOS 追加拍板）：作用域由循环绑到本轮任务
+#       （对话 id 只作隔离键＋task_id，见 tools/agent_loop.py 的
+#       round_scope 接线），任务结束循环就撤掉；下一轮是新作用域，
+#       必须重新确认。
 
 import contextvars
 import json
@@ -317,8 +320,9 @@ class ToolGateway:
          "matter_grant": 这次是不是按事项批准直接执行的（bool）}。
 
         参数 matter_scope（按事确认，2026-12-06）：本次调用所属的
-        事项作用域（一般是对话 id；不传时用 task_id 兜底，就是
-        「这一轮任务内」）。这个作用域里已有 BOOS 批准的事项时，
+        本轮作用域（循环按 round_scope 绑到本轮任务：对话 id 只作
+        隔离键的一部分＋本轮 task_id；不传时用 task_id 兜底，同样
+        只顶这一轮）。这个作用域里已有 BOOS 批准的事项时，
         要确认的工具不再逐步建卡——直接执行并在返回里标
         matter_grant=True（循环会提醒模型在汇报里写明）；只有
         requires_fresh_confirmation 认定的四种例外（超范围、写/删
@@ -420,7 +424,8 @@ class ToolGateway:
         # 按事确认（2026-12-06）：作用域里已有 BOOS 批准的事项、且这一步
         # 不属于四种例外时，不再逐步建卡，直接往下执行（matter_grant_used
         # 记下来，审计和返回里都标明）。作用域不传时用 task_id 兜底：
-        # 同一轮任务里 BOOS 点过一张卡，后续步骤也不再逐步问。
+        # 同一轮任务里 BOOS 点过一张卡，本轮后续步骤也不再逐步问；
+        # 批准只顶这一轮，任务结束由循环撤掉（见 agent_loop.run）。
         matter_grant_used = False
         if tool["needs_confirmation"] and not confirmed:
             scope = matter_scope or task_id

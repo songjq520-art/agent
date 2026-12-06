@@ -256,13 +256,15 @@ def build_loop_system_message():
         "（还剩几条同目标的）和 remaining_texts（剩的是哪几条），按它报——"
         "剩 0 条时才能说“都清干净了”，还剩时要说“删了 X 条，还剩 Y 条：……”；"
         "没调工具、没看到结果时别说删完了。"
-        "\n18. 确认按事不按步（2026-12-06 BOOS 拍板）：BOOS 在本对话里对"
-        "一件事或一个方案明确点头后，这件事范围内的后续步骤直接做，"
-        "别在聊天里逐步重复征求同意、别一步一问；只有超出已批准范围、"
-        "写/删工作区外的文件、不可逆动作、对外发送/花钱/下承诺时才"
-        "再单独问一次。拿不准算不算在已批准范围内时，按在范围内做，"
-        "在最后汇报里写明。工具结果里标了「按已批准事项直接执行」的"
-        "步骤，汇报时照实写明是按已批准事项直接做的。"
+        "\n18. 确认按事不按步（2026-12-06 BOOS 拍板）：BOOS 在这一轮里对"
+        "一件事或一个方案明确点头后，这一轮内这件事范围内的后续步骤"
+        "直接做，别在聊天里逐步重复征求同意、别一步一问；批准只顶"
+        "这一轮，这一轮结束就失效，下一轮/下一件事重新确认，别拿"
+        "上一轮的点头顶下一轮的数。只有超出已批准范围、写/删工作区"
+        "外的文件、不可逆动作、对外发送/花钱/下承诺时才再单独问"
+        "一次。拿不准算不算在已批准范围内时，按在范围内做，在最后"
+        "汇报里写明。工具结果里标了「按已批准事项直接执行」的步骤，"
+        "汇报时照实写明是按已批准事项直接做的。"
     )
 
 
@@ -574,7 +576,9 @@ class AgentLoop:
                     "不能接着跑——换模型请另开新任务。"
                 )
             # 按事确认：恢复任务时作用域优先用任务里存着的那份
-            # （建任务/建卡时写进去的），外面新传的只作兜底。
+            # （建任务时已绑好本轮 task_id），外面新传的只作兜底——
+            # 恢复的还是同一轮（停在确认卡上等点卡也算这一轮没结束），
+            # 本轮批准接着用；任务真正结束时在下面统一撤掉。
             matter_scope = task.get("matter_scope") or matter_scope
             messages = list(task.get("messages") or [])
             goal = task.get("goal") or user_prompt or ""
@@ -589,10 +593,15 @@ class AgentLoop:
 
             goal = complete_follow_up_question(raw_goal, history)
             task = make_task(goal=goal, model=self.provider.model)
-            if matter_scope:
-                # 按事确认：事项作用域存进任务，恢复时接着用
-                # （同一件事跨多轮消息/多次恢复都算同一个作用域）。
-                task["matter_scope"] = matter_scope
+            # 按事确认（只顶一轮，2026-12-06 BOOS 追加拍板）：作用域
+            # 绑到本轮任务——外面传进来的对话 id 只作隔离键的一部分，
+            # 后面拼上本轮 task_id 存进任务。下一轮是新任务、新
+            # task_id、新作用域，上一轮的批准天然用不上，必须重新
+            # 确认。恢复本任务时用存着的这份（还是同一轮）。
+            from tools.matter_approval import round_scope
+
+            matter_scope = round_scope(matter_scope, task["task_id"])
+            task["matter_scope"] = matter_scope
             if goal != raw_goal:
                 task["goal_original"] = raw_goal
             messages = [
@@ -651,13 +660,33 @@ class AgentLoop:
             # 状态改成 FAILED 存盘，再把异常原样抛出去——调用方（命令行/
             # 网页）该报的错照样报，不吞；别让任务永远挂着 RUNNING。
             # 存盘本身失败也不拦原异常（原异常更重要）。
+            # 按事确认：异常结束也是这一轮结束了，本轮批准一并撤掉，
+            # 不许残留到下一轮（BOOS 定的「只顶一轮」）。
+            self._revoke_matter_grant(matter_scope)
             try:
                 task["status"] = "FAILED"
                 self.task_store.save(task)
             except Exception:
                 pass
             raise
+        # 按事确认：任务正常跑完（mode=done）＝这一轮结束，本轮批准
+        # 当场撤掉，下一轮/下一件事重新确认。停在确认卡上
+        # （waiting_approval）不算结束——这轮还要等 BOOS 点卡后恢复
+        # 续跑，批准留着给恢复后的后续步骤用。
+        if reply.get("mode") == "done":
+            self._revoke_matter_grant(matter_scope)
         return reply
+
+    def _revoke_matter_grant(self, scope):
+        """撤掉本轮的事项批准（任务结束时调用）。撤销失败不抛错：
+        就算没撤成，残留记录的作用域绑着已结束的 task_id，下一轮
+        是新作用域，对不上、不会被误用（fail-safe 往严的方向倒）。"""
+        if not scope:
+            return
+        try:
+            self.gateway.matter_store.revoke(scope)
+        except Exception:
+            pass
 
     # ---------- 恢复 ----------
 
