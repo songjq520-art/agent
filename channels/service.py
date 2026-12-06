@@ -127,12 +127,30 @@ def build_doors(environ=None, qq_http=None, qq_transport_factory=None):
 def build_handler(run_question_callable):
     """把“问主服务一句话”的可调用对象包成门框 handler。
 
-    run_question_callable 签名：(text) -> 回复文本。
-    生产侧由常驻服务提供（内部调 main.run_question 并维护对话历史）；
-    测试侧传假的即可。
+    run_question_callable 两种签名都支持：
+      - (text) -> 回复文本（老签名，行为不变）；
+      - (text, inbound=...) -> 回复文本：多收一个 inbound 时把整封
+        InboundMessage 传下去——会话按渠道/人分键落盘（A1，
+        2026-12-06）靠的就是它：channel / sender_id / chat_type /
+        target_id 不许在这一层被丢掉。
+    生产侧由常驻服务提供（内部调 ChatState.ask 并维护对话历史）；
+    测试侧传假的即可。签名在组装时看一次，之后每条消息照着调，
+    不靠 try/except 猜（免得可调用对象内部真抛 TypeError 时被误吞、
+    还重复调用一遍）。
     """
+    import inspect
+
+    try:
+        params = inspect.signature(run_question_callable).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_inbound = "inbound" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
 
     def handler(inbound):
+        if accepts_inbound:
+            return run_question_callable(inbound.text, inbound=inbound)
         return run_question_callable(inbound.text)
 
     return handler

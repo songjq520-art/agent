@@ -127,8 +127,20 @@ from main import (
 )  # noqa: E402
 from tools.timing import Timer  # noqa: E402
 from memory.conversation_summary import (  # noqa: E402
+    CONVERSATION_SUMMARY_KEEP_LAST_ROUNDS,
+    CONVERSATION_SUMMARY_TOKEN_LIMIT,
     ConversationSummaryStore,
+    _truncate_summary,
+    estimate_messages_tokens,
     make_deepseek_summarizer,
+    summary_block,
+)
+from memory.conversation_store import (  # noqa: E402
+    WEB_DEFAULT_KEY,
+    ConversationStore,
+    key_for_inbound,
+    session_meta_for_inbound,
+    web_conversation_key,
 )
 from memory.conversation_transcript import (  # noqa: E402
     TranscriptStore,
@@ -341,8 +353,33 @@ class ChatState:
 
     def __init__(self, budget_tracker=None, memory_store=None, summary_store=None,
                  tool_gateway=None, task_store=None, search_service=None,
-                 transcript_store=None):
+                 transcript_store=None, conversation_store=None, summarizer=None,
+                 compact_token_limit=None, compact_keep_rounds=None):
         self.tracker = budget_tracker or BudgetTracker()
+        # 会话持久化（A1，2026-12-06）：历史按 conversation_key 分开存，
+        # self.messages 只是「当前活跃会话」那一份的视图（见下面的
+        # messages property）。conversation_store 不传时不落盘，行为
+        # 和以前一样（纯内存）；传了时每轮完成即落盘、会话首次用时
+        # 按键恢复「摘要 + 摘要之后最近 N 轮」。
+        self.conversation_store = conversation_store
+        # 会话压缩（A2）用的 summarizer：不传时借 summary_store 的；
+        # 两个都没有就不压缩（摘要库那条老路不受影响）。
+        self._summarizer = summarizer
+        self.compact_token_limit = (
+            compact_token_limit
+            if compact_token_limit is not None
+            else CONVERSATION_SUMMARY_TOKEN_LIMIT
+        )
+        self.compact_keep_rounds = (
+            compact_keep_rounds
+            if compact_keep_rounds is not None
+            else CONVERSATION_SUMMARY_KEEP_LAST_ROUNDS
+        )
+        self._histories = {}
+        self._history_seqs = {}
+        self._key_meta = {}
+        self._web_key = WEB_DEFAULT_KEY
+        self._active_key = self._web_key
         self.messages = []
         self.memory_store = memory_store
         self.summary_store = summary_store
@@ -364,7 +401,203 @@ class ChatState:
         # 所以问、清空、读状态都走这把锁，一次只处理一个请求；本机单人用，
         # 等一会儿没关系，顺序和预算不会错。调用模型时会一直拿着锁，
         # 期间别的请求（包括看状态、清空）会等一等，这是为了保证一致性。
-        self._lock = threading.Lock()
+        # RLock：ask() 外层要先切会话键再进 _ask_impl（它自己也拿锁），
+        # 同一线程重入必须放行；跨线程的串行语义和 Lock 一样。
+        self._lock = threading.RLock()
+
+    # ---------- 会话键与历史（A1，2026-12-06） ----------
+
+    @property
+    def messages(self):
+        """当前活跃会话的历史（视图）：背后是 _histories[活跃键] 那一份。
+
+        以前整个服务共用一条全局列表；现在按 conversation_key 分开：
+        网页一条、每个渠道私聊/群聊各一条，互不可见。老代码和测试
+        照旧读写 self.messages，读到的永远是当前活跃会话那一份。
+        """
+        return self._histories.setdefault(self._active_key, [])
+
+    @messages.setter
+    def messages(self, value):
+        value = list(value)
+        self._histories[self._active_key] = value
+        # 外部整体换入的历史没有落盘 seq 对照，seq 一律记 None：
+        # 压缩推进 summary_upto_seq 时遇到 None 就停手，不猜。
+        self._history_seqs[self._active_key] = [None] * len(value)
+
+    def _seq_list(self):
+        """当前活跃会话历史对应的落盘 seq 列表（和 messages 等长对齐）。"""
+        seqs = self._history_seqs.get(self._active_key)
+        msgs = self._histories.get(self._active_key) or []
+        if seqs is None or len(seqs) != len(msgs):
+            seqs = [None] * len(msgs)
+            self._history_seqs[self._active_key] = seqs
+        return seqs
+
+    def _is_web_active(self):
+        """当前活跃会话是不是网页那条（摘要库/全文记录只服务网页）。"""
+        return self._active_key == self._web_key
+
+    def _switch_web_key(self, new_key):
+        """网页会话换键（拿到正式 conversation id / 打开旧对话时）。
+
+        内存里正在聊的那份历史跟着过去（新键下已有历史时不覆盖，
+        调用方随后会整体换入）；落盘侧的改名由 _sync_web_key_from_summary
+        或调用方按需做。
+        """
+        old_key = self._web_key
+        if new_key != old_key:
+            if old_key in self._histories and new_key not in self._histories:
+                self._histories[new_key] = self._histories.pop(old_key)
+                self._history_seqs[new_key] = self._history_seqs.pop(
+                    old_key, [None] * len(self._histories[new_key])
+                )
+            self._web_key = new_key
+        self._active_key = new_key
+
+    def _sync_web_key_from_summary(self):
+        """网页会话有了正式 conversation id 后，把键对齐过去。
+
+        摘要库 sync 之前 current_id 可能是 None（键先用 web:dm:local）；
+        sync 建好记录后键换成 web:conv:<id>，落盘的旧轮次跟着改名，
+        不留两套真相。失败只记日志，不拦聊天。
+        """
+        if self.summary_store is None or not self._is_web_active():
+            return
+        try:
+            conv_id = getattr(self.summary_store, "current_id", None)
+        except Exception:
+            return
+        if not conv_id:
+            return
+        new_key = web_conversation_key(conv_id)
+        old_key = self._web_key
+        if new_key == old_key:
+            return
+        if self.conversation_store is not None:
+            try:
+                self.conversation_store.rename_session(old_key, new_key)
+            except Exception:
+                logger.warning("网页会话落盘改名失败。", exc_info=True)
+        self._switch_web_key(new_key)
+
+    def _activate_key(self, key, meta=None):
+        """把活跃会话切到 key（调用方已拿锁）：首次用时从落盘恢复。"""
+        if meta:
+            self._key_meta[key] = meta
+        self._active_key = key
+        self._ensure_history_loaded(key)
+
+    def _ensure_history_loaded(self, key):
+        """某会话第一次被用到时，从 conversation_store 恢复上下文。
+
+        恢复口径：摘要留在 sessions 表里（渠道问答时拼进提示），
+        内存历史只装摘要之后最近 N 轮原文（store.restore_context）。
+        已加载过的会话不重复恢复（内存那份才是正在聊的真相）。
+        """
+        if key in self._histories:
+            return
+        self._histories[key] = []
+        self._history_seqs[key] = []
+        if self.conversation_store is None:
+            return
+        try:
+            ctx = self.conversation_store.restore_context(key)
+        except Exception:
+            logger.warning("恢复会话历史失败：key=%s。", key, exc_info=True)
+            return
+        self._histories[key] = [dict(m) for m in ctx["messages"]]
+        self._history_seqs[key] = list(ctx["seqs"])
+
+    def _session_summary_block(self, key):
+        """某会话已有的摘要拼成提示块（没有摘要/没落盘时返回空串）。"""
+        if self.conversation_store is None:
+            return ""
+        try:
+            session = self.conversation_store.get_session(key)
+        except Exception:
+            logger.warning("读会话摘要失败：key=%s。", key, exc_info=True)
+            return ""
+        if not session:
+            return ""
+        return summary_block(session.get("summary") or "")
+
+    def _maybe_compact_session_locked(self):
+        """会话级压缩（A2，调用方已拿锁）：超阈值时把最老一批消息
+        先 flush 进长期记忆、再摘要进 sessions 表并推进 upto_seq。
+
+        和摘要库 maybe_compact 的分工：网页会话有 summary_store 时
+        走摘要库那条老路（这里跳过）；其余会话（渠道各键、或没配
+        summary_store 的网页）走这里。原文永远留在 messages 表，
+        这里只裁内存历史。summarizer 没配/返回空时什么都不动，
+        下一轮再试——尤其不许推进 summary_upto_seq。
+        """
+        if self.conversation_store is None:
+            return False
+        if self._is_web_active() and self.summary_store is not None:
+            return False
+        summarizer = self._summarizer
+        if summarizer is None and self.summary_store is not None:
+            summarizer = getattr(self.summary_store, "summarizer", None)
+        if summarizer is None:
+            return False
+        key = self._active_key
+        messages = self._histories.get(key) or []
+        if not messages:
+            return False
+        try:
+            if estimate_messages_tokens(messages) <= self.compact_token_limit:
+                return False
+        except Exception:
+            logger.warning("估算会话 token 失败，跳过压缩。", exc_info=True)
+            return False
+        keep = self.compact_keep_rounds * 2
+        if len(messages) <= keep:
+            return False
+        old_turns = list(messages[:-keep])
+        seqs = self._seq_list()
+        old_seqs = seqs[:-keep]
+        if any(seq is None for seq in old_seqs):
+            # 落盘 seq 对不齐（多半是外部整体换入的历史），不猜 upto，
+            # 这次不压，等历史重新对齐后再说。
+            return False
+        # 第一步：要点先 flush 进长期记忆——必须走 save_turn 入口门
+        # （它内部过 intake_gate），绝不直写账本。失败不拦压缩：
+        # 要点丢一轮还有原文在 messages 表里，下次压缩会再带上。
+        if self.memory_store is not None:
+            try:
+                self.memory_store.save_turn(
+                    [dict(m) for m in old_turns], turn_id=f"compact:{key}"
+                )
+            except Exception:
+                logger.warning("压缩前 flush 长期记忆失败。", exc_info=True)
+        # 第二步：生成摘要。返回空就不推进 upto_seq、也不裁历史。
+        session = None
+        try:
+            session = self.conversation_store.get_session(key)
+        except Exception:
+            logger.warning("读会话记录失败，跳过压缩。", exc_info=True)
+            return False
+        previous_summary = (session or {}).get("summary") or None
+        try:
+            new_summary = summarizer(old_turns, previous_summary)
+        except Exception:
+            logger.warning("会话压缩摘要失败，下一轮再试。", exc_info=True)
+            return False
+        if not (new_summary or "").strip():
+            return False
+        try:
+            self.conversation_store.update_summary(
+                key,
+                _truncate_summary(new_summary.strip()),
+                upto_seq=old_seqs[-1],
+            )
+        except Exception:
+            logger.warning("写回会话摘要失败。", exc_info=True)
+            return False
+        del messages[: len(old_turns)]
+        del seqs[: len(old_turns)]
+        return True
 
     @property
     def tool_gateway(self):
@@ -447,6 +680,15 @@ class ChatState:
                     self.summary_store.begin_conversation()
                 except Exception:
                     logger.warning("开新对话失败。", exc_info=True)
+            if self.summary_store is not None:
+                # 新对话有新 id：网页会话键跟着换到新键上（A1），
+                # 上一段的历史留在旧键下（落盘里也在），不串。
+                try:
+                    new_conv_id = self.summary_store.current_id
+                except Exception:
+                    new_conv_id = None
+                if new_conv_id:
+                    self._switch_web_key(web_conversation_key(new_conv_id))
             self.messages = []
         # 锁外再开后台线程：有话要总结、摘要启用了、总结器配了才总结。
         summarizing = bool(
@@ -569,6 +811,9 @@ class ChatState:
                 return None
             if record is None:
                 return None
+            # 网页会话键切到这段对话的键上（A1）：接下来换入的历史、
+            # 后续轮次的落盘都记在这条键下。
+            self._switch_web_key(web_conversation_key(conv_id))
             self.messages = [dict(m) for m in record.get("recent") or []]
             transcript_status = None
             try:
@@ -630,6 +875,7 @@ class ChatState:
         页面显示空白欢迎页。
         """
         with self._lock:
+            self._active_key = self._web_key
             if not self.messages:
                 # 刚启动、刚开新对话还没说话：没什么可恢复的。
                 # 注意：只看 messages——摘要文件里那份是上一段对话，
@@ -713,7 +959,32 @@ class ChatState:
                 result["channels"] = self.channel_service.health()
             return result
 
-    def ask(self, prompt):
+    def ask(self, prompt, conversation_key=None, inbound=None):
+        """问一句话（入口）：按会话键切好活跃会话再进 _ask_impl。
+
+        网页调用不传键，用网页会话；渠道调用传 conversation_key
+        （或直接传 inbound，由它算键 + 抽元数据）——历史、落盘、
+        恢复都记在那条键下，问完活跃键切回网页那条，网页路径的
+        行为和以前一模一样。
+        """
+        meta = None
+        if inbound is not None:
+            if conversation_key is None:
+                conversation_key = key_for_inbound(inbound)
+            meta = session_meta_for_inbound(inbound)
+        with self._lock:
+            if conversation_key is None:
+                self._active_key = self._web_key
+                self._ensure_history_loaded(self._web_key)
+                return self._ask_impl(prompt, None)
+            previous_key = self._active_key
+            self._activate_key(conversation_key, meta=meta)
+            try:
+                return self._ask_impl(prompt, conversation_key)
+            finally:
+                self._active_key = previous_key
+
+    def _ask_impl(self, prompt, conversation_key=None):
         """问一句话，返回给页面展示的字典。
 
         成功时：{"reply": 回答, "model": 模型名, "mode": "real",
@@ -787,6 +1058,13 @@ class ChatState:
                 block = _memory_block(memories)
                 if block:
                     model_prompt = block + "\n\n" + prompt
+            if conversation_key is not None:
+                # 渠道会话自己的摘要（A1/A2）：恢复时拼进提示，和网页
+                # 摘要一个位置；网页那份摘要不许串进渠道会话（下面
+                # run_question 也因此不传 summary_store）。
+                session_block = self._session_summary_block(conversation_key)
+                if session_block:
+                    model_prompt = session_block + "\n\n" + model_prompt
             if remember_stored:
                 # 第四轮 #8：这条“记住”已经由程序直接存进长期记忆了，
                 # 回执只说记下了就行，不再调模型——模型会多嘴补一段无关内容。
@@ -823,7 +1101,12 @@ class ChatState:
                     budget_tracker=self.tracker,
                     messages=self.messages,
                     memory_store=self.memory_store,
-                    summary_store=self.summary_store,
+                    # 渠道会话不传摘要库：那是网页会话的摘要，串进来
+                    # 就成了两套真相；渠道摘要已在上面按会话键拼好。
+                    summary_store=(
+                        None if conversation_key is not None
+                        else self.summary_store
+                    ),
                     tool_gateway=self.tool_gateway,
                     task_store=self.task_store,
                     search_service=self.search_service,
@@ -834,11 +1117,16 @@ class ChatState:
                     # 批准只顶这一轮，这轮内同事项步骤不再逐步弹确认
                     # 卡，轮结束即失效（见 tools/matter_approval.py）。
                     # 拿不到对话 id 时传 None，网关退回按任务兜底。
+                    # 渠道会话（A1）用自己的会话键当隔离键。
                     matter_scope=(
-                        f"conv:{self.summary_store.current_id}"
-                        if self.summary_store is not None
-                        and getattr(self.summary_store, "current_id", None)
-                        else None
+                        f"conv:{conversation_key}"
+                        if conversation_key is not None
+                        else (
+                            f"conv:{self.summary_store.current_id}"
+                            if self.summary_store is not None
+                            and getattr(self.summary_store, "current_id", None)
+                            else None
+                        )
                     ),
                 )
             # run_question 里量的时间（调模型、读摘要）并进本轮的计时。
@@ -946,16 +1234,25 @@ class ChatState:
         }
         if isinstance(insert_at, bool) or not isinstance(insert_at, int):
             insert_at = None
+        # 本轮两条消息在历史里的位置（落盘 seq 对齐用）：先占位 None，
+        # 摘要压缩裁剪后按 removed 修正，本轮落盘时再填真实 seq。
+        seq_list = self._seq_list()
         if insert_at is None:
+            new_positions = [len(self.messages), len(self.messages) + 1]
             self.messages.append(user_msg)
             self.messages.append(assistant_msg)
+            seq_list.extend([None, None])
         else:
             insert_pos = max(0, min(insert_at, len(self.messages)))
+            new_positions = [insert_pos, insert_pos + 1]
             self.messages[insert_pos:insert_pos] = [user_msg, assistant_msg]
+            seq_list[insert_pos:insert_pos] = [None, None]
         # 对话摘要：历史超上限就总结压缩一次，再把本轮记进最近对话列表；
         # 失败只记日志、不拦聊天。压缩从前面裁掉消息后，等确认的任务记着
         # 的插入位置也要跟着往前挪，不然恢复时插错地方。
-        if self.summary_store is not None:
+        # A1（2026-12-06）：摘要库是网页会话专属的——渠道会话不许再把
+        # 自己的轮次 sync 进网页的最近对话记录，渠道走会话存储那套。
+        if self.summary_store is not None and self._is_web_active():
             before_len = len(self.messages)
             try:
                 with timer.measure("summary_save_ms"):
@@ -966,6 +1263,31 @@ class ChatState:
             removed = before_len - len(self.messages)
             if removed > 0:
                 self._shift_waiting_history_index(removed)
+                new_positions = [pos - removed for pos in new_positions]
+                # 会话存储那边同步一份摘要 + upto_seq（同一份真相的
+                # 两个落点）：被裁掉的最老 removed 条已经进了摘要，
+                # upto_seq 就是它们里最后一条的 seq；seq 对不齐
+                # （有 None）时不猜、不写。
+                trimmed_seqs = seq_list[:removed]
+                if (
+                    self.conversation_store is not None
+                    and trimmed_seqs
+                    and all(seq is not None for seq in trimmed_seqs)
+                ):
+                    try:
+                        record = self.summary_store.current_record() or {}
+                        summary_text = record.get("summary") or ""
+                        if summary_text:
+                            self.conversation_store.update_summary(
+                                self._active_key,
+                                summary_text,
+                                upto_seq=trimmed_seqs[-1],
+                            )
+                    except Exception:
+                        logger.warning("同步会话摘要到会话存储失败。", exc_info=True)
+                del seq_list[:removed]
+            # sync 建好记录后网页会话键对齐到正式 conversation id。
+            self._sync_web_key_from_summary()
         # 回答成功后存记忆：只带本轮及最近的消息（含刚追加的新问答）。
         # 聊天纠错（“你记错了”接线）：add_turn 里已经改好/问好了，
         # 这里只把纠错结果放进返回里（"correction" 键），供页面展示：
@@ -1011,13 +1333,36 @@ class ChatState:
         if reply_override is not None:
             reply_text = reply_override
             assistant_msg["content"] = reply_override
+        # A1（2026-12-06）：本轮落盘——问答都答完了才写（已完成轮次
+        # 进程被杀也不丢），按当前会话键写进 conversation_store，
+        # 回复措辞以改好后的为准（assistant_msg 已被 override 更新）。
+        # 落盘失败只记日志、不拦聊天（内存历史还在，本轮回答照常返回）。
+        if self.conversation_store is not None:
+            try:
+                new_seqs = self.conversation_store.append_messages(
+                    self._active_key,
+                    [user_msg, assistant_msg],
+                    meta=self._key_meta.get(self._active_key),
+                )
+                for pos, seq in zip(new_positions, new_seqs):
+                    if 0 <= pos < len(seq_list):
+                        seq_list[pos] = seq
+            except Exception:
+                logger.warning("本轮对话落盘失败。", exc_info=True)
+            # A2：会话级压缩（渠道会话走这里；网页有摘要库时它内部
+            # 会跳过，网页没摘要库时也靠它兜底）。
+            try:
+                self._maybe_compact_session_locked()
+            except Exception:
+                logger.warning("会话压缩失败。", exc_info=True)
         # 38 号：全文存盘——本轮两条新消息追加进这场对话的全文记录。
         # 只追加新消息（恢复回来的旧消息不经过这里，不重复写）；
         # 摘要压缩裁掉历史前面时不影响这里，全文已经在文件里了。
         # 恢复的那轮插在历史中间时（insert_at 给了），按后面那条消息
         # 的指纹定位、插回原来的位置，不排到最后。
         # 全文存不下来不拦聊天（失败只记日志），摘要和记忆不受影响。
-        if self.summary_store is not None:
+        # A1：全文记录同样是网页会话专属的，渠道轮次不许写进去。
+        if self.summary_store is not None and self._is_web_active():
             try:
                 conv_id = self.summary_store.current_id
                 if conv_id:
@@ -2134,7 +2479,7 @@ def _is_loopback_host(host):
         return False
 
 
-def create_server(config=None, budget_tracker=None, authenticator=None, memory_store=None, summary_store=None, tool_gateway=None, task_store=None, search_service=None, transcript_store=None):
+def create_server(config=None, budget_tracker=None, authenticator=None, memory_store=None, summary_store=None, tool_gateway=None, task_store=None, search_service=None, transcript_store=None, conversation_store=None):
     """建一个网页服务（不启动），方便测试用临时端口和临时预算文件。
 
     config 是 ServerConfig；不传时用环境变量/默认值（ServerConfig.from_env()）。
@@ -2171,6 +2516,7 @@ def create_server(config=None, budget_tracker=None, authenticator=None, memory_s
         task_store=task_store,
         search_service=search_service,
         transcript_store=transcript_store,
+        conversation_store=conversation_store,
     )
     handler = make_handler(state, authenticator=authenticator)
     return ThreadingHTTPServer((config.host, config.port), handler), state
@@ -2204,9 +2550,31 @@ def start_channels(state, environ=None, pairing_path=None,
     if not channels_enabled(env):
         return None
     try:
-        def _ask(text):
+        import inspect
+
+        # 老签名 ask(text) 的打桩（测试里有）不收会话键：组装时看一次
+        # 签名，收不了身份时就按老路只传文本，不硬塞。
+        try:
+            _ask_params = inspect.signature(state.ask).parameters
+        except (TypeError, ValueError):
+            _ask_params = {}
+        _ask_accepts_identity = "conversation_key" in _ask_params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD
+            for p in _ask_params.values()
+        )
+
+        def _ask(text, inbound=None):
             try:
-                outcome = state.ask(text)
+                if inbound is not None and _ask_accepts_identity:
+                    # A1：渠道身份一路传下去——会话按渠道/人分键，
+                    # 不许在这里退化成全局一条历史。
+                    outcome = state.ask(
+                        text,
+                        conversation_key=key_for_inbound(inbound),
+                        inbound=inbound,
+                    )
+                else:
+                    outcome = state.ask(text)
             except Exception:
                 logger.warning("渠道消息问主服务失败。", exc_info=True)
                 return "十二这会儿答不上来，稍后再试。"
@@ -3075,12 +3443,21 @@ def main(argv=None):
         )
     except Exception:
         logger.warning("对话摘要未启用：建摘要库失败。", exc_info=True)
+    # 会话持久化（A1，2026-12-06）：对话历史按会话键落盘
+    # （memory/conversations.sqlite3），重启不丢已完成轮次；
+    # 建不好时不带落盘运行（纯内存老行为），服务照常启动。
+    conversation_store = None
+    try:
+        conversation_store = ConversationStore()
+    except Exception:
+        logger.warning("会话持久化未启用：建会话存储失败。", exc_info=True)
     try:
         server, _state = create_server(
             config=config,
             budget_tracker=tracker,
             memory_store=memory_store,
             summary_store=summary_store,
+            conversation_store=conversation_store,
         )
     except ValueError as exc:
         # 非回环地址又没配身份验证时，create_server 会拒绝启动；
