@@ -96,10 +96,11 @@ def build_doors(environ=None, qq_http=None, qq_transport_factory=None):
     qq_config = QQConfig.from_env(env)
     if qq_config.app_id and qq_config.app_secret:
         doors.append(
-            QQDoor(
+            _build_qq_door(
                 qq_config,
-                http=qq_http,
-                transport_factory=qq_transport_factory,
+                env,
+                qq_http=qq_http,
+                qq_transport_factory=qq_transport_factory,
             )
         )
     else:
@@ -122,6 +123,41 @@ def build_doors(environ=None, qq_http=None, qq_transport_factory=None):
         )
 
     return doors
+
+
+def _build_qq_door(qq_config, env, qq_http=None, qq_transport_factory=None):
+    """建 QQ 门：传输实现二选一（B 包，2026-12-06）。
+
+    开关 SHIER_QQ_TRANSPORT=botpy|legacy，缺省 botpy（成熟 SDK
+    qq-botpy-sdk，心跳独立任务 + ACK 超时重连 + Resume 落盘）。
+    硬规矩：botpy 导入/构造失败时自动回退 legacy QQDoor 并大声
+    警告——渠道层绝不能因为新传输起不来就整层装不上。
+    测试注入点（qq_http / qq_transport_factory）只服务于 legacy
+    离线测试，传了就直走 legacy，不受开关影响。
+    """
+    if qq_http is not None or qq_transport_factory is not None:
+        return QQDoor(
+            qq_config,
+            http=qq_http,
+            transport_factory=qq_transport_factory,
+        )
+    transport = env.get("SHIER_QQ_TRANSPORT", "botpy").strip().lower()
+    if transport == "botpy":
+        try:
+            from channels.qq.botpy_door import BotpyDoor
+
+            return BotpyDoor(qq_config)
+        except Exception:
+            logger.warning(
+                "QQ 门 botpy 传输不可用（SDK 未装/导入失败），"
+                "自动回退 legacy 传输",
+                exc_info=True,
+            )
+    elif transport != "legacy":
+        logger.warning(
+            "SHIER_QQ_TRANSPORT 取值不认：%r，按 legacy 处理", transport
+        )
+    return QQDoor(qq_config)
 
 
 def build_handler(run_question_callable):
