@@ -829,6 +829,16 @@ class ChatState:
                     search_service=self.search_service,
                     original_prompt=prompt,
                     turn_id=turn_id,
+                    # 按事确认（2026-12-06）：事项作用域 = 当前对话 id
+                    # ——同一段对话里 BOOS 批准过一件事，后续同事项
+                    # 步骤不再逐步弹确认卡（见 tools/matter_approval.py）。
+                    # 拿不到对话 id 时传 None，网关退回按任务兜底。
+                    matter_scope=(
+                        f"conv:{self.summary_store.current_id}"
+                        if self.summary_store is not None
+                        and getattr(self.summary_store, "current_id", None)
+                        else None
+                    ),
                 )
             # run_question 里量的时间（调模型、读摘要）并进本轮的计时。
             for _name, _ms in (outcome.get("timings") or {}).items():

@@ -256,6 +256,13 @@ def build_loop_system_message():
         "（还剩几条同目标的）和 remaining_texts（剩的是哪几条），按它报——"
         "剩 0 条时才能说“都清干净了”，还剩时要说“删了 X 条，还剩 Y 条：……”；"
         "没调工具、没看到结果时别说删完了。"
+        "\n18. 确认按事不按步（2026-12-06 BOOS 拍板）：BOOS 在本对话里对"
+        "一件事或一个方案明确点头后，这件事范围内的后续步骤直接做，"
+        "别在聊天里逐步重复征求同意、别一步一问；只有超出已批准范围、"
+        "写/删工作区外的文件、不可逆动作、对外发送/花钱/下承诺时才"
+        "再单独问一次。拿不准算不算在已批准范围内时，按在范围内做，"
+        "在最后汇报里写明。工具结果里标了「按已批准事项直接执行」的"
+        "步骤，汇报时照实写明是按已批准事项直接做的。"
     )
 
 
@@ -445,6 +452,9 @@ class AgentLoop:
             self.task_store = TaskStore()
         self.search_service = search_service
         self.max_tool_calls = max_tool_calls
+        # 按事确认的事项作用域：run() 开始时按本轮任务设定，
+        # 没跑过 run() 时是 None（网关退回用 task_id 兜底）。
+        self._matter_scope = None
         # 搜索工具登记一次就行（重复调 register_search_tool 不报错）。
         register_search_tool()
         # 45 号：记忆管理工具也登记一次（列/记/改/删，重复调不报错）。
@@ -528,7 +538,7 @@ class AgentLoop:
     # ---------- 入口 ----------
 
     def run(self, user_prompt, resume_task=None, pending_tool_result=None,
-            user_declined=False, goal=None, history=None):
+            user_declined=False, goal=None, history=None, matter_scope=None):
         """跑一轮工具循环。返回字典：
         {"mode": "done" / "waiting_approval",
          "reply": 最后的回答（done 时才有）,
@@ -563,6 +573,9 @@ class AgentLoop:
                     f"{task.get('model')}，现在用的是 {self.provider.model}，"
                     "不能接着跑——换模型请另开新任务。"
                 )
+            # 按事确认：恢复任务时作用域优先用任务里存着的那份
+            # （建任务/建卡时写进去的），外面新传的只作兜底。
+            matter_scope = task.get("matter_scope") or matter_scope
             messages = list(task.get("messages") or [])
             goal = task.get("goal") or user_prompt or ""
         else:
@@ -576,6 +589,10 @@ class AgentLoop:
 
             goal = complete_follow_up_question(raw_goal, history)
             task = make_task(goal=goal, model=self.provider.model)
+            if matter_scope:
+                # 按事确认：事项作用域存进任务，恢复时接着用
+                # （同一件事跨多轮消息/多次恢复都算同一个作用域）。
+                task["matter_scope"] = matter_scope
             if goal != raw_goal:
                 task["goal_original"] = raw_goal
             messages = [
@@ -590,6 +607,8 @@ class AgentLoop:
             # 它在干嘛，不用干等；恢复的任务由 _run_rounds 第一轮再记。
             self._set_progress(task, "model", "正在问模型（第 1 轮）…", 1, 0)
 
+        # 按事确认：本轮的作用域记在实例上，_run_tool_call 调网关时带上。
+        self._matter_scope = matter_scope
         try:
             task_id = task["task_id"]
             trace_id = task.get("trace_id")
@@ -1137,6 +1156,7 @@ class AgentLoop:
             confirmed=False,
             run_id=task.get("run_id"),
             registry_snapshot=registry_snapshot,
+            matter_scope=getattr(self, "_matter_scope", None) or task.get("matter_scope"),
         )
         if outcome["decision"] == "needs_approval":
             # 2026-11-21 网页测第二轮 #5：同一次删除只弹一张卡——
@@ -1233,11 +1253,21 @@ class AgentLoop:
         if not is_timeout and not result.get("ok"):
             failure_increment = 1
             repeat = (failures.get(key, 0) + 1) >= REPEAT_FAIL_LIMIT
+        content = self._tool_result_text(result)
+        if outcome.get("matter_grant"):
+            # 按事确认：这一步是按 BOOS 已批准的事项直接执行的，
+            # 没再弹卡——提醒模型在最后汇报里写明，别让 BOOS 以为
+            # 这步没经过他点头（他点的是整件事，不是这一步）。
+            content += (
+                "\n（本步按「按事确认」规矩直接执行：BOOS 已在本对话里"
+                "批准了这件事，本步在已批准范围内，没有再弹确认卡。"
+                "你在最后汇报里要写明这一步是按已批准事项直接做的。）"
+            )
         return {
             "outcome": "repeat_failed" if repeat else "done",
             "tool_name": tool_name,
             "tool_call_id": tool_call_id,
-            "content": self._tool_result_text(result),
+            "content": content,
             "record": {
                 "tool": tool_name,
                 "args": args,

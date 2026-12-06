@@ -34,6 +34,14 @@
 #       四种状态：没记录 / waiting_approval = 还没执行；
 #       executing = 执行中，或者执行完了、结果还没存上；
 #       ok/failed = 执行完了、结果也存好了。
+# 按事确认（2026-12-06，BOOS 拍板，取代原来的逐步确认口径）：
+#       BOOS 点一张卡并执行成功后，网关按卡上的事项作用域
+#       （matter_scope，一般是对话 id）登记一条事项批准；同一
+#       作用域内后续要确认的调用不再逐步建卡，直接执行并标
+#       matter_grant——只有四种例外（超范围、写/删围栏外、
+#       不可逆、对外发送/花钱/下承诺）才照旧建卡，判定在
+#       tools/matter_approval.py。拿不准算不算范围内时按
+#       在范围内执行，事后由循环提醒模型在汇报里写明。
 
 import contextvars
 import json
@@ -42,6 +50,11 @@ import threading
 
 from tasks.task_store import approval_expired, approval_sha256, make_approval
 from tools.audit import AuditLog
+from tools.matter_approval import (
+    MatterApprovalStore,
+    default_store_path,
+    requires_fresh_confirmation,
+)
 from tools.tool_registry import get_tool
 
 # 参数校验支持的 JSON Schema 类型（第一版只用得到这些，够搜索工具用了；
@@ -265,8 +278,12 @@ class ToolGateway:
     （工作区下的 .audit/audit.log，和 tools/cli.py 同一个位置）。
     """
 
-    def __init__(self, audit_log=None):
+    def __init__(self, audit_log=None, matter_store=None):
         self.audit_log = audit_log or AuditLog(_default_audit_path())
+        # 按事确认（2026-12-06，BOOS 拍板）：事项批准的存取。
+        # 不传时用默认文件（工作区 .audit/matter_approvals.json）；
+        # 测试传临时文件，不碰真实数据。
+        self.matter_store = matter_store or MatterApprovalStore(default_store_path())
 
     def can_replay(self, tool_name, registry_snapshot=None):
         """这工具能不能重复执行同一份参数（登记的 replay_safe）。
@@ -291,12 +308,22 @@ class ToolGateway:
 
     def execute(self, tool_name, args, task_id=None, trace_id=None,
                 tool_call_id=None, confirmed=False, run_id=None,
-                registry_snapshot=None):
+                registry_snapshot=None, matter_scope=None):
         """执行一次工具调用，返回决定字典：
         {"decision": "ok" / "rejected" / "needs_approval",
          "result": 工具返回（ok 时才有）,
          "reason": 拒绝或失败的原因（ok 时为 ""）,
-         "approval": 确认记录（needs_approval 时才有）}。
+         "approval": 确认记录（needs_approval 时才有）,
+         "matter_grant": 这次是不是按事项批准直接执行的（bool）}。
+
+        参数 matter_scope（按事确认，2026-12-06）：本次调用所属的
+        事项作用域（一般是对话 id；不传时用 task_id 兜底，就是
+        「这一轮任务内」）。这个作用域里已有 BOOS 批准的事项时，
+        要确认的工具不再逐步建卡——直接执行并在返回里标
+        matter_grant=True（循环会提醒模型在汇报里写明）；只有
+        requires_fresh_confirmation 认定的四种例外（超范围、写/删
+        围栏外、不可逆、对外发送/花钱/下承诺）才照旧建卡。
+        见 tools/matter_approval.py。
 
         参数 confirmed：True 表示这次是 BOOS 点了确认后执行的
         （resolve_approval 调进来），跳过“要确认”的检查，但参数校验、
@@ -390,21 +417,44 @@ class ToolGateway:
                     }
 
         # 第 4 关：确认检查——要确认的工具，没确认就不执行，只返回确认记录。
+        # 按事确认（2026-12-06）：作用域里已有 BOOS 批准的事项、且这一步
+        # 不属于四种例外时，不再逐步建卡，直接往下执行（matter_grant_used
+        # 记下来，审计和返回里都标明）。作用域不传时用 task_id 兜底：
+        # 同一轮任务里 BOOS 点过一张卡，后续步骤也不再逐步问。
+        matter_grant_used = False
         if tool["needs_confirmation"] and not confirmed:
-            approval = make_approval(
-                tool_name, args, tool_call_id or "", tool["risk_level"],
-                task_id=task_id, run_id=run_id,
-            )
-            self._audit(
-                tool_name, "needs_approval", False,
-                "等 BOOS 确认后才执行。", {**extra, "approval_id": approval["approval_id"]},
-            )
-            return {
-                "decision": "needs_approval",
-                "result": None,
-                "reason": "",
-                "approval": approval,
-            }
+            scope = matter_scope or task_id
+            fresh_reason = None
+            if scope and self.matter_store.has_grant(scope):
+                fresh_reason = requires_fresh_confirmation(
+                    tool, args, workspace_root=_workspace_root_for_fence(),
+                )
+                if fresh_reason is None:
+                    matter_grant_used = True
+                    self._audit(
+                        tool_name, "matter_grant", True,
+                        "BOOS 已批准本事项，按事确认直接执行，不再逐步确认。",
+                        {**extra, "matter_scope": scope},
+                        confirmed=True,
+                    )
+            if not matter_grant_used:
+                approval = make_approval(
+                    tool_name, args, tool_call_id or "", tool["risk_level"],
+                    task_id=task_id, run_id=run_id, matter_scope=scope,
+                )
+                self._audit(
+                    tool_name, "needs_approval", False,
+                    "等 BOOS 确认后才执行。"
+                    + (f"（{fresh_reason}）" if fresh_reason else ""),
+                    {**extra, "approval_id": approval["approval_id"]},
+                )
+                return {
+                    "decision": "needs_approval",
+                    "result": None,
+                    "reason": "",
+                    "approval": approval,
+                    "matter_grant": False,
+                }
 
         # 第 5 关：执行。无副作用的工具（side_effect_free=True，如搜索）按登记的
         #   timeout 掐表跑（见 _run_with_timeout）：超时只算“等不及了”，
@@ -445,9 +495,17 @@ class ToolGateway:
         self._audit(
             tool_name, "execute", bool(result["ok"]),
             "" if result["ok"] else str(result.get("error") or ""),
-            extra, confirmed=confirmed,
+            {**extra, "confirmation_source": "matter-grant"}
+            if matter_grant_used else extra,
+            confirmed=confirmed or matter_grant_used,
         )
-        return {"decision": "ok", "result": result, "reason": "", "approval": None}
+        return {
+            "decision": "ok",
+            "result": result,
+            "reason": "",
+            "approval": None,
+            "matter_grant": matter_grant_used,
+        }
 
     # ---------- 确认后执行 ----------
 
@@ -710,6 +768,19 @@ class ToolGateway:
             task_store, task_id, approval.get("tool", ""),
             approval.get("tool_call_id", ""), outcome["result"],
         )
+        # 按事确认（2026-12-06）：BOOS 点了这张卡并执行成功，就是
+        # 他对「这件事」点了头——按卡上记的事项作用域登记一条
+        # 事项批准，同作用域内后续的同事项步骤不再逐步建卡
+        # （四种例外仍单独确认，见 tools/matter_approval.py）。
+        # 批准只记工具名级别的摘要，不记参数内容。
+        matter_scope = approval.get("matter_scope")
+        if matter_scope:
+            try:
+                self.matter_store.grant(
+                    matter_scope, note=f"approved via {approval.get('tool', '')}",
+                )
+            except Exception:  # noqa: BLE001 - 登记失败不拦已执行完的结果
+                pass
         return {
             "decision": "ok",
             "result": outcome["result"],
@@ -743,3 +814,19 @@ def _default_audit_path():
 
     workspace = os.environ.get("TWELVE_WORKSPACE") or os.getcwd()
     return os.path.join(workspace, ".audit", "audit.log")
+
+
+def _workspace_root_for_fence():
+    """文件/终端工具共用的工作区根（围栏判定用）。
+
+    懒导入 tools.file_tool：它和网关没有循环依赖，但登记层在
+    导入时会拉起一串工具模块，顶层导入会把网关的导入变重，
+    用到时再导入更稳。拿不到时返回 None——围栏判定判不准时
+    按在范围内处理（BOOS 定的口径），真正的围栏由 Workspace
+    和 CommandRunner 执行时再查一遍。"""
+    try:
+        from tools.file_tool import workspace_root
+
+        return workspace_root()
+    except Exception:  # noqa: BLE001 - 拿不到围栏根不拦确认判定
+        return None

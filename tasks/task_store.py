@@ -124,12 +124,18 @@ def approval_sha256(args):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def make_approval(tool, args, tool_call_id, risk_level, task_id=None, run_id=None):
+def make_approval(tool, args, tool_call_id, risk_level, task_id=None, run_id=None,
+                  matter_scope=None):
     """拼一条等确认的信息：确认编号、工具名、完整参数 + 参数 sha256、
     tool_call_id、风险等级、创建时间和过期时间（10 分钟后），以及
     它所属任务的 task_id 和 run_id（执行校验时核对归属用）。
     task_id/run_id 不传时记 None——老代码和旧记录没有这两个字段，
-    读的时候按没有处理，不崩。"""
+    读的时候按没有处理，不崩。
+    matter_scope（按事确认，2026-12-06）：这张卡所属的事项作用域
+    （一般是对话 id）。BOOS 点了这张卡并执行成功后，网关按这个
+    作用域登记一条事项批准，同作用域内后续的同事项步骤不再逐步
+    建卡（见 tools/matter_approval.py）。不传时记 None，行为和
+    原来一模一样。"""
     now = datetime.now(timezone.utc)
     return {
         "approval_id": new_approval_id(),
@@ -140,6 +146,7 @@ def make_approval(tool, args, tool_call_id, risk_level, task_id=None, run_id=Non
         "risk_level": risk_level,
         "task_id": task_id,
         "run_id": run_id,
+        "matter_scope": matter_scope,
         "created_at": now.isoformat(timespec="seconds"),
         "expires_at": (now + APPROVAL_TIMEOUT).isoformat(timespec="seconds"),
     }
