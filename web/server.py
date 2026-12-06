@@ -829,6 +829,17 @@ class ChatState:
                     search_service=self.search_service,
                     original_prompt=prompt,
                     turn_id=turn_id,
+                    # 按事确认（2026-12-06）：这里只传当前对话 id 作
+                    # 隔离键——循环会把它绑到本轮任务上（＋task_id），
+                    # 批准只顶这一轮，这轮内同事项步骤不再逐步弹确认
+                    # 卡，轮结束即失效（见 tools/matter_approval.py）。
+                    # 拿不到对话 id 时传 None，网关退回按任务兜底。
+                    matter_scope=(
+                        f"conv:{self.summary_store.current_id}"
+                        if self.summary_store is not None
+                        and getattr(self.summary_store, "current_id", None)
+                        else None
+                    ),
                 )
             # run_question 里量的时间（调模型、读摘要）并进本轮的计时。
             for _name, _ms in (outcome.get("timings") or {}).items():
@@ -3003,6 +3014,18 @@ def main(argv=None):
     # 只警告一句，服务照常启动、不带记忆运行——记忆库出问题不能把
     # 服务搞崩。建失败的具体原因，create_store 已记进日志。
     tracker = BudgetTracker()
+    # 按事确认（只顶一轮，2026-12-06 BOOS 追加拍板）：服务重启后
+    # 不许残留上一轮的事项批准——启动时把批准文件清干净。清失败
+    # 只警告、不拦启动（残留记录的作用域绑着旧 task_id，新一轮
+    # 对不上，不会被误用）。
+    try:
+        from tools.matter_approval import MatterApprovalStore, default_store_path
+
+        cleared = MatterApprovalStore(default_store_path()).clear_all()
+        if cleared:
+            print(f"事项批准：清掉上一轮残留 {cleared} 条。", flush=True)
+    except Exception:
+        logger.warning("清事项批准残留失败：本次跳过，不拦启动。", exc_info=True)
     # 记忆库只走 memory/store_factory → memory/sqlite_store.py
     # （JSONL 账本是真相源，SQLite WAL 只做投影；mem0 后端已于
     # 2026-11-24 Step 2 彻底删除）。命令行（main.py 的“记住……”）
