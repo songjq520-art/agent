@@ -123,6 +123,7 @@ from main import (
     _memory_block,
     is_remember_command,
     remember_content,
+    retrieve_memory_context,
     run_question,
 )  # noqa: E402
 from tools.timing import Timer  # noqa: E402
@@ -354,7 +355,8 @@ class ChatState:
     def __init__(self, budget_tracker=None, memory_store=None, summary_store=None,
                  tool_gateway=None, task_store=None, search_service=None,
                  transcript_store=None, conversation_store=None, summarizer=None,
-                 compact_token_limit=None, compact_keep_rounds=None):
+                 compact_token_limit=None, compact_keep_rounds=None,
+                 followup_caller=None):
         self.tracker = budget_tracker or BudgetTracker()
         # 会话持久化（A1，2026-12-06）：历史按 conversation_key 分开存，
         # self.messages 只是「当前活跃会话」那一份的视图（见下面的
@@ -378,6 +380,17 @@ class ChatState:
         self._histories = {}
         self._history_seqs = {}
         self._key_meta = {}
+        # 轻量任务状态（A4b，2026-12-06）：按 conversation_key 存
+        # {last_task, params, last_tool}，外加每会话最近一轮的分类
+        # 结果（可观测痕迹，页面/测试可读）。只存内存、不落盘——
+        # 它是“接上文”用的工作状态，不是事实真相；服务重启后从
+        # 第一轮重新攒起（历史本身有第 1 包的落盘恢复兜底）。
+        self._task_states = {}
+        self._last_turn_kinds = {}
+        # 追问分类/改写用的小模型 caller（A4）：不传时用
+        # tools.followup_rewrite.default_model_caller（flash），
+        # 测试时传假的进来。
+        self._followup_caller = followup_caller
         self._web_key = WEB_DEFAULT_KEY
         self._active_key = self._web_key
         self.messages = []
@@ -437,6 +450,57 @@ class ChatState:
     def _is_web_active(self):
         """当前活跃会话是不是网页那条（摘要库/全文记录只服务网页）。"""
         return self._active_key == self._web_key
+
+    # ---------- 轻量任务状态（A4b，2026-12-06） ----------
+
+    def task_state(self, conversation_key=None):
+        """读某会话的轻量任务状态（{last_task, params, last_tool}）。
+
+        不传键时读当前活跃会话；没有状态时返回 None。返回的是副本，
+        改它不影响内部那份。
+        """
+        key = conversation_key if conversation_key is not None else self._active_key
+        state = self._task_states.get(key)
+        if state is None:
+            return None
+        return {
+            "last_task": state.get("last_task"),
+            "params": dict(state.get("params") or {}),
+            "last_tool": state.get("last_tool"),
+        }
+
+    def last_turn_kind(self, conversation_key=None):
+        """某会话最近一轮的分类结果（new_task/followup_*/chitchat）。
+
+        分类的可观测痕迹：日志里每轮都记，这里再留一份最近值，
+        页面展示和测试核对都从这儿读。没有时返回 None。
+        """
+        key = conversation_key if conversation_key is not None else self._active_key
+        return self._last_turn_kinds.get(key)
+
+    def _update_task_state_locked(self, prompt, turn_kind, outcome):
+        """一轮成功后更新当前会话的任务状态（调用方已拿锁）。
+
+        new_task：本轮的话成为新的 last_task、增量参数清零；
+        followup_delta：任务不变，把这句记进 params.deltas；
+        followup_question / chitchat：任务状态不动（问问/闲聊
+        不改变“正在办的事”）。last_tool 只从本轮 outcome 的
+        searches 痕迹里认（用过站外搜索就记 web_search），认不出
+        就保留旧值——这是轻量状态，宁可旧、不可编。
+        """
+        key = self._active_key
+        state = self._task_states.setdefault(
+            key, {"last_task": None, "params": {}, "last_tool": None}
+        )
+        if turn_kind == "new_task":
+            state["last_task"] = prompt
+            state["params"] = {}
+        elif turn_kind == "followup_delta":
+            deltas = state["params"].setdefault("deltas", [])
+            deltas.append(prompt)
+            del state["params"]["deltas"][:-5]
+        if outcome and outcome.get("searches"):
+            state["last_tool"] = "web_search"
 
     def _switch_web_key(self, new_key):
         """网页会话换键（拿到正式 conversation id / 打开旧对话时）。
@@ -654,6 +718,10 @@ class ChatState:
         """
         with self._lock:
             snapshot = [dict(m) for m in self.messages]
+            # A4b：开新对话，上一段的轻量任务状态和分类痕迹一并清掉，
+            # 别让新对话接上旧任务的“上文”。
+            self._task_states.pop(self._active_key, None)
+            self._last_turn_kinds.pop(self._active_key, None)
             closed_id = None
             previous_summary = ""
             if self.summary_store is not None and snapshot:
@@ -1038,26 +1106,65 @@ class ChatState:
                         logger.warning(
                             "“记住”直存失败，本轮仍按正常流程回答。", exc_info=True
                         )
-            # 提问前检索记忆：有结果就拼提示块，没结果就什么都不拼。
-            model_prompt = prompt
-            if self.memory_store is not None:
+            # A4（2026-12-06）：先分类、必要时改写，再检索——检索和
+            # 路由用改写后的自包含句，历史和存记忆仍用原话（原话在
+            # 下面的 original_prompt 和收尾里，一处不改）。
+            # “记住……”直存轮不分类不改写（它是指令、不是问答）。
+            turn_kind = "new_task"
+            effective_prompt = prompt
+            task_state = self.task_state()
+            if not is_remember_command(prompt):
                 try:
-                    with timer.measure("memory_search_ms"):
-                        # 第二步衰减：这里是真把记忆用上了（拼进发给模型的问题里），
-                        # 返回的这几条才强化一次；内部检索（纠错找候选等）不传。
-                        memories = self.memory_store.search(
-                            prompt, top_k=5, reinforce=True, turn_id=turn_id
+                    from tools import followup_rewrite as _fw
+
+                    history_snapshot = list(self.messages)
+                    turn_kind = _fw.classify_turn(
+                        prompt, history_snapshot, task_state,
+                        model_caller=self._followup_caller,
+                    )
+                    if turn_kind in (_fw.FOLLOWUP_DELTA, _fw.FOLLOWUP_QUESTION):
+                        effective_prompt = _fw.rewrite_followup(
+                            prompt, history_snapshot, task_state,
+                            model_caller=self._followup_caller,
                         )
-                    # 记下本轮检索到的记忆 id（最近对话上下文）：纠错时拿它当
-                    # “当前在聊什么”的提示（见 Mem0Store.note_context）。
-                    self.memory_store.note_context(memories)
                 except Exception:
-                    # 检索失败也不拦聊天，只记一条日志，原样提问。
-                    logger.warning("记忆检索失败，本次不带记忆继续。", exc_info=True)
-                    memories = []
+                    # 分类/改写出任何问题都不许拦聊天：按新任务、用
+                    # 原句继续（模块内部已对模型不可用做了降级，
+                    # 这里是最后一道兜底）。
+                    logger.warning("追问分类/改写失败，本轮按原句继续。", exc_info=True)
+                    turn_kind = "new_task"
+                    effective_prompt = prompt
+            self._last_turn_kinds[self._active_key] = turn_kind
+            logger.info(
+                "turn_class | kind=%s conv=%s rewritten=%s",
+                turn_kind, self._active_key, effective_prompt != prompt,
+            )
+            # 提问前检索记忆：有结果就拼提示块，没结果就什么都不拼。
+            # A5a（2026-12-06）：走全项目唯一的 retrieve_memory_context
+            # （search 一次 + 相关性门 + note_context 一次），
+            # run_question 靠下面传的 memory_retrieved=True 跳过，
+            # 不再搜第二遍（以前两边各搜一次、reinforce 记两次，
+            # 且那边搜的还是拼好块的 prompt）。第二步衰减的口径不变：
+            # 这里是真把记忆用上了，返回的这几条才强化一次。
+            # 检索问句用 effective_prompt（改写过的自包含句）。
+            model_prompt = effective_prompt
+            if self.memory_store is not None:
+                with timer.measure("memory_search_ms"):
+                    memories = retrieve_memory_context(
+                        self.memory_store, effective_prompt, turn_id=turn_id
+                    )
                 block = _memory_block(memories)
                 if block:
-                    model_prompt = block + "\n\n" + prompt
+                    model_prompt = block + "\n\n" + effective_prompt
+            if turn_kind == "followup_delta":
+                # A4b：增量调整时把上一任务状态带进提示，主模型按
+                # 增量处理、别当新任务（状态块拼在最前面，和摘要块
+                # 同一层级）。
+                from tools.followup_rewrite import task_state_block
+
+                state_block = task_state_block(task_state)
+                if state_block:
+                    model_prompt = state_block + "\n\n" + model_prompt
             if conversation_key is not None:
                 # 渠道会话自己的摘要（A1/A2）：恢复时拼进提示，和网页
                 # 摘要一个位置；网页那份摘要不许串进渠道会话（下面
@@ -1112,6 +1219,15 @@ class ChatState:
                     search_service=self.search_service,
                     original_prompt=prompt,
                     turn_id=turn_id,
+                    # A5a：本轮记忆已在上面检索过并拼进 model_prompt，
+                    # run_question 不许再搜第二遍（没记忆库时它那边
+                    # 本来也不搜，传 True 无副作用）。
+                    memory_retrieved=True,
+                    # A4：路由按改写后的自包含句分难易；没改写时
+                    # 传 None，run_question 按原话路由（老行为）。
+                    route_text=(
+                        effective_prompt if effective_prompt != prompt else None
+                    ),
                     # 按事确认（2026-12-06）：这里只传当前对话 id 作
                     # 隔离键——循环会把它绑到本轮任务上（＋task_id），
                     # 批准只顶这一轮，这轮内同事项步骤不再逐步弹确认
@@ -1188,6 +1304,9 @@ class ChatState:
                     },
                 }
             result = outcome["result"]
+            # A4b：这轮答成了，更新本会话的轻量任务状态（下一轮的
+            # 分类和增量处理靠它接上文）。
+            self._update_task_state_locked(prompt, turn_kind, outcome)
             return self._finish_turn_locked(
                 prompt,
                 result["text"],

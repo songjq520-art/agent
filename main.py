@@ -155,6 +155,78 @@ def _mentions_date_or_weekday(text):
     return bool(re.search(r"\d{1,2}月\d{1,2}[日号]|\d{4}-\d{2}-\d{2}", s))
 
 
+# MEMORY_RELEVANCE_MIN_SCORE（注入相关性门，A5b，2026-12-06）：
+# search 返回的候选，score 低于这个数就不注入发给模型的提示——
+# 以前 top_k 搜回什么就拼什么，半句话碎片、低相关条目照样进提示，
+# 反而把模型带偏（“扩大范围”那次就是这么答非所问的）。全部不过线
+# 时本轮不拼记忆块（abstain：没有能回答问题的记忆就别拿近似的猜）。
+# 取值依据：score 的口径在 memory/sqlite_store.py 的 search——
+#   verbatim（原样命中）恒 1.0；semantic = 0.6·余弦 + 0.4·关键词重合，
+#   且余弦本身要 ≥ SEARCH_THRESHOLD(0.4) 才有资格进候选；
+#   keyword / graph 路的 score 是关键词重合度（按字算，0–1）。
+# 0.4 和检索层自己的语义资格线对齐：语义路 score<0.4 意味着余弦和
+# 关键词双低；关键词路 <0.4 意味着问题里的字大半没在这条记忆里出现。
+# 这是超参（可调）：先取保守值，只挡双低的；上线后看日志里被挡的
+# 条数和答非所问的反馈再调。没给 score 或 score 不是数字的条目不挡
+# （判不了就不乱杀，老格式条目走这条）。
+MEMORY_RELEVANCE_MIN_SCORE = 0.4
+
+
+def filter_relevant_memories(memories, min_score=MEMORY_RELEVANCE_MIN_SCORE):
+    """相关性门：滤掉 score 低于 min_score 的候选，返回过线的列表。
+
+    只按返回里的 score 字段判；score 缺失/不是数字的条目保留
+    （判不了不乱杀）。被挡的条数记日志，上线后据此调阈值。
+    """
+    kept = []
+    dropped = 0
+    for item in memories or []:
+        score = item.get("score") if isinstance(item, dict) else None
+        if (
+            isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and score < min_score
+        ):
+            dropped += 1
+            continue
+        kept.append(item)
+    if dropped:
+        logger.info(
+            "记忆相关性门：%d 条低于 %.2f 被挡下（剩 %d 条注入）。",
+            dropped, min_score, len(kept),
+        )
+    return kept
+
+
+def retrieve_memory_context(memory_store, query, turn_id=None):
+    """本轮唯一的记忆检索（A5a，2026-12-06）：search(reinforce=True)
+    一次 → 相关性门 → note_context 一次，返回过门后的记忆列表。
+
+    以前 web 的 ask() 和 run_question 各搜一次：同一轮搜两遍、
+    reinforce 记两次（账本 TOUCH 双写）、而且 run_question 那次搜的
+    还是已经拼好记忆块的 prompt。现在检索实现只剩这一处：web 路
+    ask() 先调它、再把 memory_retrieved=True 传给 run_question 让
+    那边跳过；命令行/直接调用时 run_question 自己调它。每轮恰好
+    一次 search、一次 note_context。
+    检索失败返回 []（不拦聊天，和以前一样，只记日志）。
+    """
+    try:
+        memories = memory_store.search(
+            query, top_k=5, reinforce=True, turn_id=turn_id
+        )
+    except Exception:
+        logger.warning("记忆检索失败，本次不带记忆继续。", exc_info=True)
+        return []
+    memories = filter_relevant_memories(memories)
+    try:
+        # 记下本轮检索到的记忆 id（最近对话上下文）：纠错时拿它当
+        # “当前在聊什么”的提示（见记忆库的 note_context）。
+        memory_store.note_context(memories)
+    except Exception:
+        logger.warning("记忆上下文登记失败，本次继续。", exc_info=True)
+    return memories
+
+
 def _memory_block(memories, token_max=MEMORY_CONTEXT_TOKEN_MAX):
     """把找到的相关记忆拼成一段提示，塞进发给模型的消息里。
 
@@ -297,7 +369,7 @@ def _memory_block(memories, token_max=MEMORY_CONTEXT_TOKEN_MAX):
         "“我不敢把……当成铁结论”“我不敢当成确定的结论”“根据我这边记录的信息”"
         "“这两条都只是背景参考”“按这条线索看”这类像在念数据库审计的话；"
         "先说结论再说依据，结论只说一句、别绕圈子；直接用人话说结论，"
-        "比如“你每天投 5 块买万家纳指”。只在真的拿不准时才说一句“不太确定”，"
+        "比如直接说“你喜欢喝茶”。只在真的拿不准时才说一句“不太确定”，"
         "别每句都加免责。别编造保存、工具之类的说法（比如“工具报错了”“没存进去”）——"
         "你不知道存没存进去，别猜；只按上面给你的记忆回答。"
         "还没联网核实过的信息（比如店名、价格、排名、哪家店怎么样）都是凭脑子里"
@@ -694,7 +766,7 @@ def _run_deepseek_with_tools(prompt, original_prompt, model_prompt, provider,
     }
 
 
-def run_question(prompt, task_type="question", budget_tracker=None, messages=None, memory_store=None, summary_store=None, tool_gateway=None, task_store=None, search_service=None, resume_task=None, pending_tool_result=None, user_declined=False, original_prompt=None, confirm_callback=None, turn_id=None, matter_scope=None):
+def run_question(prompt, task_type="question", budget_tracker=None, messages=None, memory_store=None, summary_store=None, tool_gateway=None, task_store=None, search_service=None, resume_task=None, pending_tool_result=None, user_declined=False, original_prompt=None, confirm_callback=None, turn_id=None, matter_scope=None, memory_retrieved=False, route_text=None):
     """跑一次普通问答任务（最简单的运行示例）.
 
     参数 prompt：用户的问题；task_type：任务类型，默认 "question"。
@@ -731,6 +803,14 @@ def run_question(prompt, task_type="question", budget_tracker=None, messages=Non
     参数 turn_id：本轮的 id（2026-11-19）——网页 ask() 在检索之前就
     生成、传进来；命令行直接调时不传，这里现生成一个。检索强化和存
     记忆用同一个 id：强化记的“这轮用过”和存进去的那轮是同一轮。
+    参数 memory_retrieved（A5a，2026-12-06）：调用方（web 的 ask）已经
+    用 retrieve_memory_context 检索过、并把记忆块拼进 prompt 时传
+    True，这里不再搜第二遍——每轮只检索一次。不传/False 时这里
+    自己检索（命令行 chat_loop 和直接调用走这条）。
+    参数 route_text（A4，2026-12-06）：路由按哪句话分难易——web 路
+    把追问短句改写成自包含句后传改写句进来（检索与路由用改写句，
+    历史和存记忆仍用原话）；不传时按 original_prompt or prompt
+    路由，和以前一样。
     返回：字典，含 mode（模式）、route（路由结果）、result（模型结果或 None）、message（提示）。
     模式：
       - "demo"（演示模式）：无 Key，只演示配置 + 路由，不调用模型；
@@ -751,7 +831,9 @@ def run_question(prompt, task_type="question", budget_tracker=None, messages=Non
     # 满血路由（2026-11-13）：按 BOOS 原话分难易，不按拼了记忆提示块的
     # model_prompt 分——记忆块里提到的词不能左右模型选择；original_prompt
     # 没传时（命令行）prompt 本来就是原话，直接用它。
-    routing = route(original_prompt or prompt, task_type)
+    # A4（2026-12-06）：web 路传了 route_text（追问改写后的自包含句）
+    # 时按改写句路由——短句本身分不出难易，改写句才是这轮真要问的事。
+    routing = route(route_text or original_prompt or prompt, task_type)
     # 第 0 步地基：计时——搜记忆、读摘要、调模型、存记忆各花多久都记下来，
     # 26 号“慢在哪”才有数。只量时间、不改行为；提前返回时已量的还在。
     timer = Timer()
@@ -810,19 +892,18 @@ def run_question(prompt, task_type="question", budget_tracker=None, messages=Non
     # 先找相关记忆，拼进发给模型的问题里（历史里仍记原话，
     # 这里只改发给模型的那一份）；找不到记忆时原样提问，不注入近似记忆。
     model_prompt = prompt
-    if memory_store is not None and resume_task is None:
-        try:
-            with timer.measure("memory_search_ms"):
-                # 第二步衰减：这里是真把记忆用上了（拼进发给模型的问题里），
-                # 返回的这几条才强化一次；内部检索（纠错找候选等）不传。
-                memories = memory_store.search(prompt, top_k=5, reinforce=True, turn_id=turn_id)
-            # 记下本轮检索到的记忆 id（最近对话上下文）：纠错时拿它当
-            # “当前在聊什么”的提示（见记忆库的 note_context）。
-            memory_store.note_context(memories)
-        except Exception:
-            # 记忆检索失败也不拦聊天，只记一条日志，原样提问。
-            logger.warning("记忆检索失败，本次不带记忆继续。", exc_info=True)
-            memories = []
+    if memory_store is not None and resume_task is None and not memory_retrieved:
+        # A5a（2026-12-06）：检索走全项目唯一的 retrieve_memory_context
+        # （search 一次 + 相关性门 + note_context 一次）。web 的 ask()
+        # 已经检索过时传 memory_retrieved=True，这里整段跳过——以前
+        # 两边各搜一次，reinforce 每轮记两次。检索的问句用原话
+        # （original_prompt），不拿拼了摘要/别的提示块的 prompt 去搜。
+        # 第二步衰减：这里是真把记忆用上了（拼进发给模型的问题里），
+        # 返回的这几条才强化一次；内部检索（纠错找候选等）不传。
+        with timer.measure("memory_search_ms"):
+            memories = retrieve_memory_context(
+                memory_store, original_prompt or prompt, turn_id=turn_id
+            )
         block = _memory_block(memories)
         if block:
             model_prompt = block + "\n\n" + prompt

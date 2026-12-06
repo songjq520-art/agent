@@ -92,7 +92,7 @@ class DeepSeekProvider:
             self.price_cached_input = cfg["price_cached_input_per_1m"]
 
     def chat(self, prompt, ledger="chat", task_id=None, trace_id=None, thinking=None,
-             purpose="日常", caller=""):
+             purpose="日常", caller="", temperature=None):
         """向 DeepSeek 提一个问题（单次问答），返回字典。
 
         返回格式：{"text": 回答文本, "usage": Token 使用量或 None,
@@ -119,11 +119,12 @@ class DeepSeekProvider:
             thinking=thinking,
             purpose=purpose,
             caller=caller,
+            temperature=temperature,
         )
 
     def chat_messages(self, messages, ledger="chat", task_id=None, trace_id=None,
                       thinking=None, model=None, max_tokens=None,
-                      purpose="日常", caller=""):
+                      purpose="日常", caller="", temperature=None):
         """用完整消息历史向 DeepSeek 提问（多轮对话），返回字典。
 
         参数 messages：消息历史列表，按时间顺序排列，每项为
@@ -241,6 +242,11 @@ class DeepSeekProvider:
                 )
             # 思考开关放请求体顶层（DeepSeek 官方写法）。
             payload["thinking"] = {"type": thinking}
+        if temperature is not None:
+            # temperature（采样温度）：不传时请求体里不带这个键、行为和
+            # 以前一模一样；传了才透传——追问改写（tools/followup_rewrite）
+            # 传 0，要的是确定性改写、不要发挥。
+            payload["temperature"] = temperature
         try:
             response = requests.post(url, headers=headers, json=payload, timeout=60)
             response.raise_for_status()
