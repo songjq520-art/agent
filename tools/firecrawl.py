@@ -130,3 +130,25 @@ def scrape(url, timeout=_TIMEOUT_SECONDS):
         "title": metadata.get("title") or "",
         "markdown": markdown,
     }
+
+
+class _ThrottledSlot:
+    """只增不改的公开节流上下文：与 scrape 共享同一把锁与最小间隔。"""
+
+    def __enter__(self):
+        _lock.acquire()
+        try:
+            _throttle()
+        except BaseException:
+            _lock.release()
+            raise
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _lock.release()
+        return False
+
+
+def throttled_call():
+    """供 tools/search.py 等同源 Firecrawl 客户端复用的串行节流上下文。"""
+    return _ThrottledSlot()

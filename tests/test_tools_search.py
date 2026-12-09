@@ -378,6 +378,7 @@ def test_scheduler_failed_and_empty_listed_separately():
         anysearch=FakeProvider("anysearch", [ToolError("anysearch 挂了")]),
         tavily=FakeProvider("tavily", []),
         parallel=FakeProvider("parallel", [ToolError("parallel 挂了")]),
+        firecrawl=FakeProvider("firecrawl", [], available=False),
     )
     outcome = service.search("q")
     assert outcome.status == "failed"
@@ -393,6 +394,7 @@ def test_scheduler_all_fail_is_honest():
         anysearch=FakeProvider("anysearch", [ToolError("anysearch 挂了")]),
         tavily=FakeProvider("tavily", [ToolError("tavily 挂了")]),
         parallel=FakeProvider("parallel", [ToolError("parallel 挂了")]),
+        firecrawl=FakeProvider("firecrawl", [ToolError("firecrawl 挂了")]),
     )
     outcome = service.search("q")
     assert outcome.status == "failed"
@@ -408,11 +410,12 @@ def test_scheduler_all_empty_is_no_results():
         anysearch=FakeProvider("anysearch", []),
         tavily=FakeProvider("tavily", []),
         parallel=FakeProvider("parallel", []),
+        firecrawl=FakeProvider("firecrawl", []),
     )
     outcome = service.search("查不到的东西")
     assert outcome.status == "no_results"
     assert outcome.results == []
-    assert len(outcome.attempts) == 3
+    assert len(outcome.attempts) == 4
 
 
 def test_scheduler_force_provider_direct():
@@ -1064,6 +1067,7 @@ def test_date_range_all_filtered_reports_date_filter():
         anysearch=FakeProvider("anysearch", []),
         tavily=tavily,
         parallel=FakeProvider("parallel", []),
+        firecrawl=FakeProvider("firecrawl", []),
     )
     outcome = service.search("q", date_range={"start": "2026-11-10", "end": "2026-11-10"})
     assert outcome.status == "no_results"

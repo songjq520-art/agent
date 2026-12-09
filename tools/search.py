@@ -20,14 +20,17 @@
 # Tavily 没 Key 就不可用。
 
 import json
+import logging
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 
 import requests
 
+from tools import firecrawl
 from tools.date_numbers import (
     english_market_close_query,
     extract_dated_numbers,
@@ -36,10 +39,13 @@ from tools.date_numbers import (
 )
 from tools.errors import QuotaExhausted, ToolError
 
+logger = logging.getLogger(__name__)
+
 ANYSEARCH_API_URL = "https://api.anysearch.com/v1/search"
 ANYSEARCH_GENERAL_TAG = "general.general"
 TAVILY_API_URL = "https://api.tavily.com/search"
 PARALLEL_MCP_URL = "https://mcp.parallel.ai/mcp"
+FIRECRAWL_SEARCH_API_URL = "https://api.firecrawl.dev/v2/search"
 
 _DEFAULT_TIMEOUT = 30
 _SNIPPET_MAX_CHARS = 1000
@@ -640,6 +646,148 @@ class ParallelProvider:
         )
 
 
+def _extract_firecrawl_items(payload):
+    """把 Firecrawl v2 search 的响应映射成 _normalize_results 认识的条目列表。
+
+    兼容 data 为列表、data 为含 web/results/news 的字典、或顶层 results 三种形态；
+    只提取通用搜索字段（title/url/description->snippet/markdown->content/日期/score），
+    不做多余抓取。
+    """
+    raw_items = []
+    if isinstance(payload, list):
+        raw_items = payload
+    elif isinstance(payload, dict):
+        data = payload.get("data")
+        if isinstance(data, list):
+            raw_items = data
+        elif isinstance(data, dict):
+            for key in ("web", "results", "news"):
+                bucket = data.get(key)
+                if isinstance(bucket, list):
+                    raw_items.extend(bucket)
+        elif isinstance(payload.get("results"), list):
+            raw_items = payload["results"]
+
+    mapped = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        url = item.get("url") or item.get("link") or metadata.get("sourceURL") or ""
+        title = item.get("title") or metadata.get("title") or ""
+        snippet = (
+            item.get("description")
+            or item.get("snippet")
+            or item.get("markdown")
+            or item.get("content")
+            or item.get("text")
+            or ""
+        )
+        content = item.get("markdown") or item.get("content") or item.get("text") or ""
+        published_at = (
+            item.get("published_at")
+            or item.get("publish_date")
+            or item.get("publishedDate")
+            or item.get("date")
+            or metadata.get("publishedTime")
+            or metadata.get("publishedDate")
+        )
+        entry = {
+            "url": url,
+            "title": title,
+            "snippet": snippet,
+            "published_at": published_at,
+            "score": item.get("score"),
+        }
+        if content:
+            entry["content"] = content
+        mapped.append(entry)
+    return mapped
+
+
+class FirecrawlSearchProvider:
+    """Firecrawl v2 search：无钥匙免费档补强兜底（不注册、不带 Key、不切付费档）。
+
+    复用 tools/firecrawl.py 的串行 + 至少 3 秒间隔节流（与 scrape 共享同一把锁与
+    上次调用时间戳）；结果走 _normalize_results 归一化；调用与失败均写入日志留痕。
+    """
+
+    name = "firecrawl"
+
+    def __init__(self, session=None, timeout=None):
+        self.session = session or requests.Session()
+        self.timeout = (
+            timeout if timeout is not None else firecrawl._TIMEOUT_SECONDS
+        )
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def unavailable_reason(self):
+        return None
+
+    def search(self, query, max_results=5):
+        if not (query or "").strip():
+            raise ToolError("查询不能为空")
+        limit = max(1, min(10, int(max_results or 5)))
+        body = {
+            "query": query.strip(),
+            "limit": limit,
+        }
+        headers = {"Content-Type": "application/json"}
+        started = time.monotonic()
+        called_at = _now_iso()
+        try:
+            with firecrawl.throttled_call():
+                try:
+                    response = self.session.post(
+                        FIRECRAWL_SEARCH_API_URL,
+                        json=body,
+                        headers=headers,
+                        timeout=self.timeout,
+                    )
+                except Exception as exc:
+                    raise ToolError(f"firecrawl 搜索请求失败：{exc}") from exc
+            _check_http_error(response, "firecrawl")
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                raise ToolError("firecrawl 返回了无法解析的结果") from exc
+            if isinstance(payload, dict) and payload.get("success") is False:
+                err_detail = payload.get("error") or str(payload)[:200]
+                raise ToolError(f"firecrawl 搜索没成功：{err_detail}")
+            results = _normalize_results(_extract_firecrawl_items(payload))[:limit]
+        except (QuotaExhausted, ToolError) as exc:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            reason = exc.message if isinstance(exc, QuotaExhausted) else str(exc)
+            logger.warning(
+                "search provider=firecrawl time=%s query=%r results=0 elapsed_ms=%d error_type=%s reason=%s",
+                called_at,
+                query,
+                elapsed_ms,
+                type(exc).__name__,
+                reason,
+            )
+            raise
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        logger.info(
+            "search provider=firecrawl time=%s query=%r results=%d elapsed_ms=%d",
+            called_at,
+            query,
+            len(results),
+            elapsed_ms,
+        )
+        return SearchOutcome(
+            query=query,
+            provider="firecrawl",
+            status="ok" if results else "no_results",
+            results=results,
+            fetched_at=called_at,
+        )
+
+
 # ---------- 统一调度器 ----------
 
 # 路由表（按任务类型，不是一股脑全试）：
@@ -656,6 +804,9 @@ _CHAINS = {
     "normal": ["anysearch", "tavily", "parallel"],
     "structured": ["anysearch", "tavily", "parallel"],
 }
+# 第 4 顺位补强兜底（2026-12-08 十一拍板）：严格排在 ParallelProvider 之后，
+# 前三家（AnySearch → Tavily → Parallel）有结果时绝不触发；不改前三家分工。
+_FALLBACK_PROVIDERS = ("firecrawl",)
 # 交叉验证的搭档：主服务是谁，就用另一个服务的结果互相印证。
 # AnySearch（主力）的搭档是 Tavily（验证位），正合分工，不用改。
 _CROSS_CHECK_PARTNER = {"anysearch": "tavily", "tavily": "anysearch", "parallel": "anysearch"}
@@ -1000,11 +1151,14 @@ class SearchService:
     接进聊天时由调用方传一个 DeepSeek 翻译器；不传就不翻译，行为不变。
     """
 
-    def __init__(self, anysearch=None, tavily=None, parallel=None, translator=None):
+    def __init__(
+        self, anysearch=None, tavily=None, parallel=None, firecrawl=None, translator=None
+    ):
         self.providers = {
             "anysearch": anysearch or AnySearchProvider(),
             "tavily": tavily or TavilyProvider(),
             "parallel": parallel or ParallelProvider(),
+            "firecrawl": firecrawl or FirecrawlSearchProvider(),
         }
         self.translator = translator
 
@@ -1089,7 +1243,11 @@ class SearchService:
                 raise ToolError(f"未知的搜索服务：{force_provider}")
             chain = [force_provider]
         else:
-            chain = _CHAINS[kind]
+            chain = list(_CHAINS[kind]) + [
+                p
+                for p in _FALLBACK_PROVIDERS
+                if p in self.providers and p not in _CHAINS[kind]
+            ]
         attempts = []
         outcome = None
         winning_translated = False
@@ -1113,6 +1271,19 @@ class SearchService:
                 )
                 continue
             except ToolError as exc:
+                attempts.append(
+                    {"provider": name, "status": "failed", "reason": str(exc)}
+                )
+                continue
+            except Exception as exc:
+                if name != "firecrawl":
+                    raise
+                logger.warning(
+                    "search provider=firecrawl query=%r results=0 error_type=%s reason=%s",
+                    send_query,
+                    type(exc).__name__,
+                    str(exc),
+                )
                 attempts.append(
                     {"provider": name, "status": "failed", "reason": str(exc)}
                 )
@@ -1193,7 +1364,7 @@ class SearchService:
                     # 别写“三个服务都没法用”，实际只试了一个。
                     error = f"指定的服务没法用：{skipped}"
                 else:
-                    error = f"三个服务都没法用：{skipped}"
+                    error = f"所有搜索服务都没法用：{skipped}"
                 status = "failed"
             return SearchOutcome(
                 query=query,
