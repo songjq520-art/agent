@@ -430,6 +430,11 @@ def test_scheduler_silent_degrade_when_firecrawl_fails(exc, caplog):
     assert len(fc_attempts) == 1
     assert fc_attempts[0]["status"] == "failed"
     assert fc_attempts[0]["reason"]
+    if isinstance(exc, RuntimeError):
+        assert any(
+            "provider=firecrawl" in rec.getMessage() and "RuntimeError" in rec.getMessage()
+            for rec in caplog.records
+        )
 
 
 def test_degrade_demo_mock_firecrawl_broken_other_providers_still_return_results():
@@ -593,3 +598,186 @@ def test_scheduler_firecrawl_error_with_key_never_leaks_in_outcome_or_logs(monke
     assert fake_key not in (outcome.error or "")
     assert fake_key not in str(outcome.attempts)
     assert fake_key not in caplog.text
+
+
+# ---------- 10. 自审补强：异常边界、锁释放、共享节流、畸形载荷与交叉验证 ----------
+
+
+@pytest.mark.parametrize("failing_provider", ["anysearch", "tavily", "parallel"])
+def test_scheduler_does_not_swallow_unexpected_exception_from_first_three(failing_provider):
+    """第 4 顺位的非预期异常吞咽仅限 firecrawl，前三家抛非预期异常必须原样透出。"""
+    providers = {
+        "anysearch": FakeProvider("anysearch", []),
+        "tavily": FakeProvider("tavily", []),
+        "parallel": FakeProvider("parallel", []),
+        "firecrawl": FakeProvider("firecrawl", [_ok_outcome("q", "firecrawl", ["https://fc.com/1"])]),
+    }
+    providers[failing_provider] = FakeProvider(
+        failing_provider, [RuntimeError(f"{failing_provider} unexpected bug")]
+    )
+    service = SearchService(**providers)
+    with pytest.raises(RuntimeError, match=f"{failing_provider} unexpected bug"):
+        service.search("q")
+    assert providers["firecrawl"].calls == []
+
+
+def test_firecrawl_search_releases_lock_on_post_and_throttle_exceptions(monkeypatch):
+    def _boom_post(url, kw):
+        assert firecrawl._lock.locked() is True
+        raise requests.Timeout("timed out inside lock")
+
+    provider = FirecrawlSearchProvider(session=FakeSession(_boom_post))
+    with pytest.raises(ToolError):
+        provider.search("lock release post error")
+    assert firecrawl._lock.locked() is False
+
+    def _boom_throttle():
+        assert firecrawl._lock.locked() is True
+        raise RuntimeError("throttle interrupted")
+
+    monkeypatch.setattr(firecrawl, "_throttle", _boom_throttle)
+    with pytest.raises(RuntimeError, match="throttle interrupted"):
+        provider.search("lock release throttle error")
+    assert firecrawl._lock.locked() is False
+
+
+def test_firecrawl_search_and_scrape_share_throttle_interval(monkeypatch):
+    """验证 scrape 与 FirecrawlSearchProvider.search 共享同一 _last_call_at 节流窗口。"""
+    clock = [100.0]
+    sleeps = []
+
+    def _fake_monotonic():
+        return clock[0]
+
+    def _fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    monkeypatch.setattr(firecrawl, "_MIN_INTERVAL_SECONDS", 3.0)
+    monkeypatch.setattr(firecrawl, "_last_call_at", 0.0)
+    monkeypatch.setattr(firecrawl.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(firecrawl.time, "sleep", _fake_sleep)
+    monkeypatch.setattr(
+        firecrawl.requests,
+        "post",
+        lambda *a, **kw: FakeResponse(
+            200,
+            {"success": True, "data": {"markdown": "hello body", "metadata": {"title": "Doc"}}},
+        ),
+    )
+
+    scraped = firecrawl.scrape("https://example.com/page")
+    assert scraped["markdown"] == "hello body"
+    assert sleeps == []
+
+    # 1 秒后发起 search，应与 scrape 共享 _last_call_at，补睡 2.0 秒
+    clock[0] += 1.0
+    search_session = FakeSession(
+        lambda url, kw: FakeResponse(
+            200, {"success": True, "data": {"web": [{"title": "T", "url": "https://example.com/r"}]}}
+        )
+    )
+    outcome = FirecrawlSearchProvider(session=search_session).search("shared throttle")
+    assert outcome.status == "ok"
+    assert sleeps == [pytest.approx(2.0)]
+    assert firecrawl._lock.locked() is False
+
+
+def test_firecrawl_search_malformed_and_variant_payloads():
+    # 含 \xa0 尾字节的 UTF-8 双重编码乱码（"你" = E4 BD A0），确保不被误 strip 损坏
+    mojibake_ni = "你好".encode("utf-8").decode("latin-1")
+    payload = {
+        "success": True,
+        "data": {
+            "web": [
+                None,
+                "not-a-dict",
+                {"url": "   ", "title": "blank url"},
+                {"url": 12345, "title": "non-str url"},
+                {"url": "https://valid.example.com/1", "title": 999, "description": ["bad"]},
+            ],
+            "results": [
+                {"link": "https://valid.example.com/2", "title": mojibake_ni, "text": "from results"},
+            ],
+            "news": [
+                {"metadata": {"sourceURL": "https://valid.example.com/3", "title": "News Title"}, "snippet": "news"},
+            ],
+        },
+    }
+    provider = FirecrawlSearchProvider(session=FakeSession(lambda u, kw: FakeResponse(200, payload)))
+    outcome = provider.search("variant payload", max_results=5)
+    assert outcome.status == "ok"
+    assert [r.url for r in outcome.results] == [
+        "https://valid.example.com/1",
+        "https://valid.example.com/2",
+        "https://valid.example.com/3",
+    ]
+    assert outcome.results[0].title == "https://valid.example.com/1"
+    assert outcome.results[1].title == "你好"
+    assert outcome.results[2].title == "News Title"
+
+    # 顶层 results 分支
+    top_results = {"results": [{"url": "https://top.example.com/1", "title": "Top"}]}
+    outcome_top = FirecrawlSearchProvider(
+        session=FakeSession(lambda u, kw: FakeResponse(200, top_results))
+    ).search("top results")
+    assert outcome_top.status == "ok"
+    assert outcome_top.results[0].url == "https://top.example.com/1"
+
+    # 顶层为原始类型 / 非列表 data 均静默返回 no_results
+    for weird in ({"success": True, "data": "oops"}, {"success": True, "data": {"web": "bad"}}, "raw-str", 42):
+        weird_out = FirecrawlSearchProvider(
+            session=FakeSession(lambda u, kw, w=weird: FakeResponse(200, w))
+        ).search("weird payload")
+        assert weird_out.status == "no_results"
+        assert weird_out.results == []
+
+
+def test_firecrawl_redacts_key_across_200_char_boundary_and_unexpected_exc(monkeypatch, caplog):
+    fake_key = "fc-fake-boundary-secret-7777"
+    monkeypatch.setenv("FIRECRAWL_API_KEY", fake_key)
+    padded_payload = {"success": False, "detail": ("x" * 185) + fake_key + " tail"}
+    provider = FirecrawlSearchProvider(
+        session=FakeSession(lambda u, kw: FakeResponse(200, padded_payload))
+    )
+    with caplog.at_level(logging.WARNING, logger="tools.search"):
+        with pytest.raises(ToolError) as exc_info:
+            provider.search("boundary redact")
+    assert fake_key not in str(exc_info.value)
+    assert "fc-fake-boundary" not in str(exc_info.value)
+    assert fake_key not in caplog.text
+
+    # SearchService 捕获 firecrawl 意外异常时同样脱敏
+    caplog.clear()
+
+    class _ExplodingFirecrawl(FirecrawlSearchProvider):
+        def search(self, query, max_results=5):
+            raise RuntimeError(f"unexpected boom with Bearer {self.api_key}")
+
+    service = SearchService(
+        anysearch=FakeProvider("anysearch", []),
+        tavily=FakeProvider("tavily", []),
+        parallel=FakeProvider("parallel", []),
+        firecrawl=_ExplodingFirecrawl(api_key=fake_key),
+    )
+    with caplog.at_level(logging.WARNING, logger="tools.search"):
+        outcome = service.search("q")
+    assert outcome.status == "failed"
+    assert fake_key not in (outcome.error or "")
+    assert fake_key not in str(outcome.attempts)
+    assert fake_key not in caplog.text
+    assert "Bearer" not in caplog.text
+
+
+def test_scheduler_cross_check_with_firecrawl_winner_is_safe():
+    fc = FakeProvider("firecrawl", [_ok_outcome("q", "firecrawl", ["https://fc.com/1"])])
+    service = SearchService(
+        anysearch=FakeProvider("anysearch", []),
+        tavily=FakeProvider("tavily", []),
+        parallel=FakeProvider("parallel", []),
+        firecrawl=fc,
+    )
+    outcome = service.search("q", cross_check=True)
+    assert outcome.status == "ok"
+    assert outcome.provider == "firecrawl"
+    assert len(outcome.results) == 1

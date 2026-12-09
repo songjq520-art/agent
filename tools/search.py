@@ -646,6 +646,14 @@ class ParallelProvider:
         )
 
 
+def _first_str(*values, strip=False):
+    """取第一个非空白字符串；strip=False 时保留原串字节（避免切掉双编码中文里的 \\xa0）。"""
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip() if strip else value
+    return ""
+
+
 def _extract_firecrawl_items(payload):
     """把 Firecrawl v2 search 的响应映射成 _normalize_results 认识的条目列表。
 
@@ -673,24 +681,31 @@ def _extract_firecrawl_items(payload):
         if not isinstance(item, dict):
             continue
         metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
-        url = item.get("url") or item.get("link") or metadata.get("sourceURL") or ""
-        title = item.get("title") or metadata.get("title") or ""
-        snippet = (
-            item.get("description")
-            or item.get("snippet")
-            or item.get("markdown")
-            or item.get("content")
-            or item.get("text")
-            or ""
+        url = _first_str(
+            item.get("url"), item.get("link"), metadata.get("sourceURL"), strip=True
         )
-        content = item.get("markdown") or item.get("content") or item.get("text") or ""
+        title = _first_str(item.get("title"), metadata.get("title"))
+        snippet = _first_str(
+            item.get("description"),
+            item.get("snippet"),
+            item.get("markdown"),
+            item.get("content"),
+            item.get("text"),
+        )
+        content = _first_str(
+            item.get("markdown"), item.get("content"), item.get("text")
+        )
         published_at = (
-            item.get("published_at")
-            or item.get("publish_date")
-            or item.get("publishedDate")
-            or item.get("date")
-            or metadata.get("publishedTime")
-            or metadata.get("publishedDate")
+            _first_str(
+                item.get("published_at"),
+                item.get("publish_date"),
+                item.get("publishedDate"),
+                item.get("date"),
+                metadata.get("publishedTime"),
+                metadata.get("publishedDate"),
+                strip=True,
+            )
+            or None
         )
         entry = {
             "url": url,
@@ -773,8 +788,8 @@ class FirecrawlSearchProvider:
                 raise ToolError("firecrawl 返回了无法解析的结果") from exc
             if isinstance(payload, dict) and payload.get("success") is False:
                 err_detail = self._redact_secret(
-                    payload.get("error") or str(payload)[:200]
-                )
+                    payload.get("error") or str(payload)
+                )[:200]
                 raise ToolError(f"firecrawl 搜索没成功：{err_detail}")
             results = _normalize_results(_extract_firecrawl_items(payload))[:limit]
         except (QuotaExhausted, ToolError) as exc:
@@ -1298,14 +1313,16 @@ class SearchService:
             except Exception as exc:
                 if name != "firecrawl":
                     raise
+                redact = getattr(provider, "_redact_secret", None)
+                reason = redact(exc) if callable(redact) else str(exc)
                 logger.warning(
                     "search provider=firecrawl query=%r results=0 error_type=%s reason=%s",
                     send_query,
                     type(exc).__name__,
-                    str(exc),
+                    reason,
                 )
                 attempts.append(
-                    {"provider": name, "status": "failed", "reason": str(exc)}
+                    {"provider": name, "status": "failed", "reason": reason}
                 )
                 continue
             if candidate.status == "no_results":
