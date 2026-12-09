@@ -15,7 +15,7 @@
 #     的结果互相印证（多源印证）；失败和无结果区分开；保留来源 URL 和时间；
 #     所有服务都失败/都没结果时老实说失败，绝不编结果。
 #
-# Key 只从环境变量读（ANYSEARCH_API_KEY、TAVILY_API_KEY），绝不进代码、
+# Key 只从环境变量读（ANYSEARCH_API_KEY、TAVILY_API_KEY、FIRECRAWL_API_KEY），绝不进代码、
 # 绝不进聊天、绝不打进日志。AnySearch 没 Key 也能用匿名额度（官网说的），
 # Tavily 没 Key 就不可用。
 
@@ -706,7 +706,7 @@ def _extract_firecrawl_items(payload):
 
 
 class FirecrawlSearchProvider:
-    """Firecrawl v2 search：无钥匙免费档补强兜底（不注册、不带 Key、不切付费档）。
+    """Firecrawl v2 search：免费档补强兜底（有 FIRECRAWL_API_KEY 时带 Bearer 头，无 Key 时保持无钥匙请求）。
 
     复用 tools/firecrawl.py 的串行 + 至少 3 秒间隔节流（与 scrape 共享同一把锁与
     上次调用时间戳）；结果走 _normalize_results 归一化；调用与失败均写入日志留痕。
@@ -714,10 +714,22 @@ class FirecrawlSearchProvider:
 
     name = "firecrawl"
 
-    def __init__(self, session=None, timeout=None):
+    def __init__(self, api_key=None, session=None, timeout=None):
+        raw_key = (
+            api_key if api_key is not None else os.environ.get("FIRECRAWL_API_KEY")
+        )
+        self.api_key = raw_key.strip() if isinstance(raw_key, str) else raw_key
         self.session = session or requests.Session()
         self.timeout = (
             timeout if timeout is not None else firecrawl._TIMEOUT_SECONDS
+        )
+
+    def _redact_secret(self, text):
+        text = str(text)
+        if not self.api_key:
+            return text
+        return text.replace(f"Bearer {self.api_key}", "[REDACTED]").replace(
+            self.api_key, "[REDACTED]"
         )
 
     @property
@@ -737,6 +749,8 @@ class FirecrawlSearchProvider:
             "limit": limit,
         }
         headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
         started = time.monotonic()
         called_at = _now_iso()
         try:
@@ -749,19 +763,25 @@ class FirecrawlSearchProvider:
                         timeout=self.timeout,
                     )
                 except Exception as exc:
-                    raise ToolError(f"firecrawl 搜索请求失败：{exc}") from exc
+                    raise ToolError(
+                        f"firecrawl 搜索请求失败：{self._redact_secret(exc)}"
+                    ) from exc
             _check_http_error(response, "firecrawl")
             try:
                 payload = response.json()
             except ValueError as exc:
                 raise ToolError("firecrawl 返回了无法解析的结果") from exc
             if isinstance(payload, dict) and payload.get("success") is False:
-                err_detail = payload.get("error") or str(payload)[:200]
+                err_detail = self._redact_secret(
+                    payload.get("error") or str(payload)[:200]
+                )
                 raise ToolError(f"firecrawl 搜索没成功：{err_detail}")
             results = _normalize_results(_extract_firecrawl_items(payload))[:limit]
         except (QuotaExhausted, ToolError) as exc:
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            reason = exc.message if isinstance(exc, QuotaExhausted) else str(exc)
+            reason = self._redact_secret(
+                exc.message if isinstance(exc, QuotaExhausted) else str(exc)
+            )
             logger.warning(
                 "search provider=firecrawl time=%s query=%r results=0 elapsed_ms=%d error_type=%s reason=%s",
                 called_at,

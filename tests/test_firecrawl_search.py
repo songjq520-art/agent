@@ -96,8 +96,9 @@ def _ok_outcome(query, provider, urls):
 
 @pytest.fixture(autouse=True)
 def _no_sleep_in_throttle(monkeypatch):
-    """单测离线零等待：将 firecrawl 节流间隔置 0（不改节流逻辑本身）。"""
+    """单测离线零等待：将 firecrawl 节流间隔置 0，并隔离环境变量避免污染无 Key 用例。"""
     monkeypatch.setattr(firecrawl, "_MIN_INTERVAL_SECONDS", 0)
+    monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
 
 
 # ---------- 1. 正常响应归一化与无 Key / 无隐私请求体 ----------
@@ -463,3 +464,132 @@ def test_scheduler_force_provider_firecrawl():
     assert outcome.provider == "firecrawl"
     assert anysearch.calls == []
     assert fc.calls == ["q"]
+
+
+# ---------- 9. FIRECRAWL_API_KEY 鉴权头与不泄钥校验 ----------
+
+
+def test_firecrawl_search_sends_bearer_header_when_env_key_set(monkeypatch, caplog):
+    fake_key = "fc-fake-env-key-001"
+    monkeypatch.setenv("FIRECRAWL_API_KEY", fake_key)
+    payload = {
+        "success": True,
+        "data": {"web": [{"title": "T", "url": "https://docs.firecrawl.dev/1", "description": "d"}]},
+    }
+    session = FakeSession(lambda url, kw: FakeResponse(200, payload))
+    provider = FirecrawlSearchProvider(session=session)
+    with caplog.at_level(logging.INFO, logger="tools.search"):
+        outcome = provider.search("with key query", max_results=3)
+
+    assert outcome.status == "ok"
+    assert len(session.calls) == 1
+    call = session.calls[0]
+    assert call["url"] == "https://api.firecrawl.dev/v2/search"
+    headers = call["kwargs"]["headers"]
+    assert headers == {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {fake_key}",
+    }
+    assert call["kwargs"]["json"] == {"query": "with key query", "limit": 3}
+    assert fake_key not in caplog.text
+    assert "Bearer" not in caplog.text
+
+
+def test_firecrawl_search_explicit_api_key_overrides_env(monkeypatch):
+    monkeypatch.setenv("FIRECRAWL_API_KEY", "fc-fake-env-ignored")
+    payload = {
+        "success": True,
+        "data": [{"title": "T", "url": "https://a.example.com/1", "description": "d"}],
+    }
+    session = FakeSession(lambda url, kw: FakeResponse(200, payload))
+    provider = FirecrawlSearchProvider(api_key="fc-fake-explicit-002", session=session)
+    outcome = provider.search("explicit key query")
+
+    assert outcome.status == "ok"
+    headers = session.calls[0]["kwargs"]["headers"]
+    assert headers["Authorization"] == "Bearer fc-fake-explicit-002"
+
+
+@pytest.mark.parametrize("env_value", [None, "", "   "])
+def test_firecrawl_search_omits_authorization_header_when_no_key(monkeypatch, env_value):
+    if env_value is None:
+        monkeypatch.delenv("FIRECRAWL_API_KEY", raising=False)
+    else:
+        monkeypatch.setenv("FIRECRAWL_API_KEY", env_value)
+    payload = {
+        "success": True,
+        "data": {"web": [{"title": "T", "url": "https://a.example.com/1", "description": "d"}]},
+    }
+    session = FakeSession(lambda url, kw: FakeResponse(200, payload))
+    provider = FirecrawlSearchProvider(session=session)
+    outcome = provider.search("keyless query")
+
+    assert outcome.status == "ok"
+    headers = session.calls[0]["kwargs"]["headers"]
+    assert headers == {"Content-Type": "application/json"}
+    assert all(k.lower() != "authorization" for k in headers)
+
+
+@pytest.mark.parametrize(
+    "case_name,expected_exc",
+    [
+        ("http_403", ToolError),
+        ("http_500", ToolError),
+        ("http_429", QuotaExhausted),
+        ("network_error", ToolError),
+        ("network_error_echoes_key", ToolError),
+        ("success_false_echoes_key", ToolError),
+    ],
+)
+def test_firecrawl_search_error_paths_never_leak_api_key(monkeypatch, caplog, case_name, expected_exc):
+    fake_key = "fc-fake-secret-do-not-leak-999"
+    monkeypatch.setenv("FIRECRAWL_API_KEY", fake_key)
+
+    def _handler(url, kw):
+        if case_name == "http_403":
+            return FakeResponse(403, {"error": f"forbidden for {fake_key}"})
+        if case_name == "http_500":
+            return FakeResponse(500, {"error": "internal server error"})
+        if case_name == "http_429":
+            return FakeResponse(429, {"error": "rate limit"})
+        if case_name == "network_error":
+            raise requests.ConnectionError("proxy connection refused")
+        if case_name == "network_error_echoes_key":
+            raise requests.ConnectionError(f"failed with Bearer {fake_key}")
+        if case_name == "success_false_echoes_key":
+            return FakeResponse(200, {"success": False, "error": f"invalid key {fake_key}"})
+        raise AssertionError(f"unknown case: {case_name}")
+
+    provider = FirecrawlSearchProvider(session=FakeSession(_handler))
+    with caplog.at_level(logging.WARNING, logger="tools.search"):
+        with pytest.raises(expected_exc) as exc_info:
+            provider.search("fault with key")
+
+    err_text = exc_info.value.message if isinstance(exc_info.value, QuotaExhausted) else str(exc_info.value)
+    assert fake_key not in err_text
+    assert fake_key not in str(exc_info.value)
+    assert caplog.records
+    for rec in caplog.records:
+        assert fake_key not in rec.getMessage()
+        assert "Bearer" not in rec.getMessage()
+
+
+def test_scheduler_firecrawl_error_with_key_never_leaks_in_outcome_or_logs(monkeypatch, caplog):
+    fake_key = "fc-fake-scheduler-secret-888"
+    monkeypatch.setenv("FIRECRAWL_API_KEY", fake_key)
+    fc_provider = FirecrawlSearchProvider(
+        session=FakeSession(lambda url, kw: FakeResponse(403, {"error": "forbidden"}))
+    )
+    service = SearchService(
+        anysearch=FakeProvider("anysearch", []),
+        tavily=FakeProvider("tavily", []),
+        parallel=FakeProvider("parallel", []),
+        firecrawl=fc_provider,
+    )
+    with caplog.at_level(logging.WARNING, logger="tools.search"):
+        outcome = service.search("q")
+
+    assert outcome.status == "failed"
+    assert fake_key not in (outcome.error or "")
+    assert fake_key not in str(outcome.attempts)
+    assert fake_key not in caplog.text
