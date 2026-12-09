@@ -23,8 +23,8 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-# 调用用途只认这三类：日常（正常业务）、测试、探针（体检探活等）。
-PURPOSES = ("日常", "测试", "探针")
+# 调用用途只认这四类：日常（正常业务）、测试、探针（体检探活等）、主动消息判断。
+PURPOSES = ("日常", "测试", "探针", "主动消息判断")
 
 # 环境变量名：改账本文件位置（测试隔离、对账临时账本都靠它）。
 ENV_PATH_VAR = "SHIER_LLM_CALLS_PATH"

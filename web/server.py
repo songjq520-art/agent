@@ -2896,7 +2896,8 @@ class MemoryMaintenanceScheduler:
                  probe_interval_seconds=900, backup_runner=None,
                  backup_hour=3, backup_minute=51, on_network_recovered=None,
                  shadow_runner=None, shadow_interval_seconds=24 * 3600,
-                 autogen_runner=None, autogen_interval_seconds=24 * 3600):
+                 autogen_runner=None, autogen_interval_seconds=24 * 3600,
+                 proactive_runner=None):
         self._store = store
         self._state_path = Path(state_path)
         self._decay_interval = float(decay_interval_seconds)
@@ -2936,6 +2937,10 @@ class MemoryMaintenanceScheduler:
         # autogen 键（旧测试按原样断言）。
         self._autogen_runner = autogen_runner
         self._autogen_interval = float(autogen_interval_seconds)
+        # 主动发信息定时触发（一期，2026-12-09）：proactive_runner 注入时
+        # 每圈 tick 检查是否落入配置触发点；没注入就是没这项任务，
+        # run_due 返回值不多出 proactive 键（旧测试按原样断言）。
+        self._proactive_runner = proactive_runner
 
     def _load_state(self):
         try:
@@ -2972,11 +2977,14 @@ class MemoryMaintenanceScheduler:
             ran["shadow"] = False
         if self._autogen_runner is not None:
             ran["autogen"] = False
+        if self._proactive_runner is not None:
+            ran["proactive"] = False
         self._run_decay_due(state, now, ran)
         self._run_self_check_due(state, now, ran)
         self._run_backup_due(state, now, ran)
         self._run_shadow_due(state, now, ran)
         self._run_autogen_due(state, now, ran)
+        self._run_proactive_due(state, now, ran)
         self._pending_known = bool(state.get("self_check_pending")) or bool(
             state.get("backup_pending")
         )
@@ -3292,6 +3300,21 @@ class MemoryMaintenanceScheduler:
         state[key] = now
         ran["autogen"] = True
 
+    def _run_proactive_due(self, state, now, ran):
+        """主动发信息定时唤醒检查（只叫醒、不直发；异常只记日志不拖垮调度）。"""
+        runner = self._proactive_runner
+        if runner is None:
+            return
+        try:
+            result = runner(now=now) or {}
+            if isinstance(result, dict):
+                state["proactive_last_check"] = now
+                state["proactive_last_triggered"] = int(result.get("triggered") or 0)
+        except Exception:
+            logger.warning("记忆维护：主动消息定时触发检查失败。", exc_info=True)
+            state["proactive_last_check"] = now
+        ran["proactive"] = True
+
     def stop(self):
         self._stop.set()
 
@@ -3501,6 +3524,23 @@ def start_memory_maintenance(store):
             "技能生成接线构造失败：技能生成批次暂不挂载。", exc_info=True
         )
 
+    proactive_runner = None
+    try:
+        from proactive.wiring import make_proactive_maintenance_runner
+
+        env_proactive_dir = os.environ.get("SHIER_PROACTIVE_DATA_DIR", "").strip()
+        repo_root = Path(__file__).resolve().parent.parent
+        if env_proactive_dir:
+            proactive_data_dir = Path(env_proactive_dir)
+        elif ledger_path and not Path(ledger_path).resolve().is_relative_to(repo_root / "memory"):
+            # 测试使用 tmp_path 时自动隔离到同级目录，绝不污染真实 data/proactive
+            proactive_data_dir = memory_dir / "proactive"
+        else:
+            proactive_data_dir = repo_root / "data" / "proactive"
+        proactive_runner = make_proactive_maintenance_runner(proactive_data_dir)
+    except Exception:
+        logger.warning("主动消息定时触发挂接失败：本次暂不挂载。", exc_info=True)
+
     healthcheck_wakeup = _healthcheck_wakeup(store, memory_dir)
     scheduler = MemoryMaintenanceScheduler(
         store,
@@ -3527,6 +3567,7 @@ def start_memory_maintenance(store):
         autogen_interval_seconds=_maintenance_interval_value(
             "SHIER_AUTOGEN_INTERVAL_HOURS", 24
         ) * 3600,
+        proactive_runner=proactive_runner,
         on_network_recovered=(
             healthcheck_wakeup.on_network_recovered
             if healthcheck_wakeup is not None
