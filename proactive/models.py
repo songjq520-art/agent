@@ -108,6 +108,7 @@ class DecisionResult:
     shadow_mode: bool = False
     stage: str = "rule"
     approved_message: ApprovedProactiveMessage | None = None
+    completed_task_ids: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 

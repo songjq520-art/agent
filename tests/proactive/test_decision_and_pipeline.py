@@ -115,7 +115,11 @@ def _build_stack(
         config_store=store,
         clock=clock.now,
         recent_chat_reader=(lambda: recent_chat) if recent_chat is not None else None,
-        pending_matters_reader=(lambda: pending_matters) if pending_matters is not None else None,
+        pending_matters_reader=(
+            pending_matters
+            if callable(pending_matters)
+            else ((lambda: pending_matters) if pending_matters is not None else None)
+        ),
     )
     engine = ProactiveDecisionEngine(
         config_store=store,
@@ -528,3 +532,134 @@ def test_memory_maintenance_scheduler_runs_proactive_runner(tmp_path):
     sched_plain = MemoryMaintenanceScheduler(_DummyStore(), tmp_path / "m2.json")
     ran_plain = sched_plain.run_due(now=1700000000.0)
     assert "proactive" not in ran_plain
+
+
+# ---- P0-4：历史 COMPLETED 任务时效过滤、已汇报销账、条数上限与 PendingQuestions 适配 ----
+
+
+def _seed_tasks_json(path, tasks):
+    """直接落盘 tasks.json（保留历史 updated_at，不被 TaskStore.save 改写为当前墙钟）。"""
+    path.write_text(
+        json.dumps({t["task_id"]: t for t in tasks}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def test_old_completed_tasks_do_not_bypass_non_preferred_window(tmp_path, proactive_dir, ledger_path):
+    """P0-4：TaskStore 里塞入 100 条超过 24h 的历史 COMPLETED 任务，不得打穿免打扰延后窗口。"""
+    from proactive.context_builder import make_pending_matters_reader
+    from tasks.task_store import TaskStore, make_task
+
+    now = datetime(2026, 12, 9, 14, 0, tzinfo=SHANGHAI_TZ)  # 非偏好时段、非傍晚窗口
+    clock = FakeClock(now)
+    tasks_file = tmp_path / "tasks_old.json"
+    old_ts = (now - timedelta(hours=30)).isoformat(timespec="seconds")
+    tasks = []
+    for i in range(100):
+        t = make_task(f"历史旧任务-{i}", "deepseek-flash", task_id=f"task_old_{i}")
+        t["status"] = "COMPLETED"
+        t["updated_at"] = old_ts
+        tasks.append(t)
+    _seed_tasks_json(tasks_file, tasks)
+    task_store = TaskStore(str(tasks_file))
+
+    reader = make_pending_matters_reader(task_store=task_store, clock=clock.now)
+    assert reader() == []
+
+    stack = _build_stack(
+        proactive_dir,
+        ledger_path,
+        clock,
+        pending_matters=reader,
+        responses=[{"text": json.dumps({"action": "send", "topic": "t", "reason": "r", "content": "不应触发"})}],
+    )
+    wake = WakeRequest.create("schedule:midday_check", clock.now())
+    outcome = stack["pipeline"].handle_wake(wake)
+    assert outcome.decision.action == "defer"
+    assert outcome.decision.reason == "outside_preferred_window"
+    assert outcome.decision.model_called is False
+
+
+def test_recent_completed_task_penetrates_once_then_marked_reported(tmp_path, proactive_dir, ledger_path):
+    """P0-4：1 小时内完成的 COMPLETED 任务首次可穿透非偏好时段；真发后销账，二次唤醒不再穿透。"""
+    from proactive.context_builder import make_pending_matters_reader
+    from tasks.task_store import TaskStore, make_task
+
+    now = datetime(2026, 12, 9, 14, 0, tzinfo=SHANGHAI_TZ)  # 非偏好时段
+    clock = FakeClock(now)
+    tasks_file = tmp_path / "tasks_recent.json"
+    recent_ts = (now - timedelta(hours=1)).isoformat(timespec="seconds")
+    t = make_task("帮我查完报告", "deepseek-flash", task_id="task_recent_1")
+    t["status"] = "COMPLETED"
+    t["result"] = "报告已整理好"
+    t["updated_at"] = recent_ts
+    _seed_tasks_json(tasks_file, [t])
+    task_store = TaskStore(str(tasks_file))
+
+    store_cfg_ref = {}
+    reader = make_pending_matters_reader(
+        task_store=task_store,
+        clock=clock.now,
+        reported_ids_getter=lambda: store_cfg_ref["store"].load_state().get("reported_completed_task_ids", []),
+    )
+    stack = _build_stack(
+        proactive_dir,
+        ledger_path,
+        clock,
+        daily_send_limit=3,
+        pending_matters=reader,
+        responses=[
+            {"text": json.dumps({"action": "send", "topic": "report_done", "reason": "任务完成", "content": "报告整理好了，方便时可以看。"}, ensure_ascii=False)},
+            {"text": json.dumps({"action": "send", "topic": "other", "reason": "不应再触发", "content": "不应该再发。"}, ensure_ascii=False)},
+        ],
+    )
+    store_cfg_ref["store"] = stack["store"]
+
+    # 首次唤醒：允许穿透并送达
+    out1 = stack["pipeline"].handle_wake(WakeRequest.create("schedule:midday_1", clock.now()))
+    assert out1.decision.action == "send"
+    assert out1.send_receipt is not None and out1.send_receipt.delivered is True
+    assert "task_recent_1" in out1.decision.completed_task_ids
+    state_after = stack["store"].load_state()
+    assert "task_recent_1" in state_after["reported_completed_task_ids"]
+
+    # 第二次唤醒（仍在非偏好时段）：已销账不再穿透，直接 defer 且零模型调用
+    clock.advance(minutes=10)
+    out2 = stack["pipeline"].handle_wake(WakeRequest.create("schedule:midday_2", clock.now()))
+    assert out2.decision.action == "defer"
+    assert out2.decision.reason == "outside_preferred_window"
+    assert out2.decision.model_called is False
+
+
+def test_shadow_mode_does_not_mark_completed_task_reported(tmp_path, proactive_dir, ledger_path):
+    """P0-4：shadow_mode=True 影子演练只读安全，不把真实未汇报任务标成已汇报。"""
+    from proactive.context_builder import make_pending_matters_reader
+    from tasks.task_store import TaskStore, make_task
+
+    now = datetime(2026, 12, 9, 14, 0, tzinfo=SHANGHAI_TZ)
+    clock = FakeClock(now)
+    tasks_file = tmp_path / "tasks_shadow.json"
+    t = make_task("影子模式任务", "deepseek-flash", task_id="task_shadow_1")
+    t["status"] = "COMPLETED"
+    t["updated_at"] = (now - timedelta(minutes=30)).isoformat(timespec="seconds")
+    _seed_tasks_json(tasks_file, [t])
+    task_store = TaskStore(str(tasks_file))
+
+    reader = make_pending_matters_reader(task_store=task_store, clock=clock.now)
+    stack = _build_stack(
+        proactive_dir,
+        ledger_path,
+        clock,
+        shadow_mode=True,
+        pending_matters=reader,
+        responses=[
+            {"text": json.dumps({"action": "send", "topic": "shadow_t", "reason": "r", "content": "影子演练消息。"}, ensure_ascii=False)},
+        ],
+    )
+    out = stack["pipeline"].handle_wake(WakeRequest.create("schedule:shadow_1", clock.now()))
+    assert out.decision.action == "send"
+    assert out.decision.shadow_mode is True
+    assert out.send_receipt is None
+    assert stack["store"].load_state()["reported_completed_task_ids"] == []
+
+

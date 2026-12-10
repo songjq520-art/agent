@@ -6,7 +6,7 @@
 #   4. 真实 ConversationStore / TaskStore / PendingQuestions 只读适配器验证。
 
 import ast
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 import pytest
@@ -156,3 +156,57 @@ def test_readonly_adapters_with_real_stores(tmp_path):
     matters_reader = make_pending_matters_reader(task_store=task_store, pending_questions=pq)
     matters = matters_reader()
     assert any(m["title"] == "核对日志清理" and m["status"] == "COMPLETED" for m in matters)
+
+
+def test_pending_matters_reader_caps_recent_completed_and_reads_pending_questions(tmp_path):
+    """P0-4：20 条近期完成任务截断为 max_completed，且真实 PendingQuestions.list_unanswered() 正确读出并截断。"""
+    now = datetime(2026, 12, 9, 18, 0, tzinfo=SHANGHAI_TZ)
+    tasks_file = tmp_path / "tasks_cap.json"
+    tasks_map = {}
+    for i in range(20):
+        t = make_task(f"近期完成-{i}", "deepseek-flash", task_id=f"task_cap_{i:02d}")
+        t["status"] = "COMPLETED"
+        t["updated_at"] = (now - timedelta(minutes=20 - i)).isoformat(timespec="seconds")
+        tasks_map[t["task_id"]] = t
+    tasks_file.write_text(
+        json.dumps(tasks_map, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    task_store = TaskStore(str(tasks_file))
+
+    pq = PendingQuestions(path=tmp_path / "pq_real.json")
+    for i in range(8):
+        pq.add(
+            kind="importance",
+            text=f"要不要记住这件事-{i}？",
+            options=["进核心", "当一次性经历", "不存"],
+            reason="测试待问读取",
+            memory_id=f"mem-{i}",
+            turn_id=f"turn-{i}",
+        )
+    assert not hasattr(pq, "list_pending")
+    assert hasattr(pq, "list_unanswered")
+
+    reader = make_pending_matters_reader(
+        task_store=task_store,
+        pending_questions=pq,
+        clock=lambda: now,
+        max_completed=5,
+        max_questions=5,
+    )
+    matters = reader()
+    completed = [m for m in matters if m["source"] == "task_store" and m["status"] == "COMPLETED"]
+    questions = [m for m in matters if m["source"] == "pending_questions"]
+
+    assert len(completed) == 5
+    # 按完成时间倒序取最新的 5 条（19, 18, 17, 16, 15）
+    assert [m["task_id"] for m in completed] == [
+        "task_cap_19",
+        "task_cap_18",
+        "task_cap_17",
+        "task_cap_16",
+        "task_cap_15",
+    ]
+    assert len(questions) == 5
+    assert all("要不要记住这件事-" in q["title"] for q in questions)
+

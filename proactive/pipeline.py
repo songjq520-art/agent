@@ -41,7 +41,11 @@ class ProactivePipeline:
                 raise RuntimeError("非影子模式下未配置发送层")
             receipt = self._sender.deliver(decision.approved_message)
             if receipt.delivered:
-                self._record_sent_state(decision.topic, decision.content)
+                self._record_sent_state(
+                    decision.topic,
+                    decision.content,
+                    completed_task_ids=decision.completed_task_ids,
+                )
 
         return PipelineOutcome(
             wake_request=wake,
@@ -49,7 +53,12 @@ class ProactivePipeline:
             send_receipt=receipt,
         )
 
-    def _record_sent_state(self, topic: str, content: str) -> None:
+    def _record_sent_state(
+        self,
+        topic: str,
+        content: str,
+        completed_task_ids: list[str] | None = None,
+    ) -> None:
         cfg = self._config_store.load_config()
         raw_now = self._clock() if self._clock is not None else None
         now_iso = to_local_dt(raw_now, cfg.timezone).isoformat(timespec="seconds")
@@ -63,4 +72,13 @@ class ProactivePipeline:
             "content": content,
             "summary": content[:40],
         }
+        if completed_task_ids:
+            reported = list(state.get("reported_completed_task_ids") or [])
+            seen = set(reported)
+            for tid in completed_task_ids:
+                tid_str = str(tid or "").strip()
+                if tid_str and tid_str not in seen:
+                    reported.append(tid_str)
+                    seen.add(tid_str)
+            state["reported_completed_task_ids"] = reported[-200:]
         self._config_store.save_state(state)

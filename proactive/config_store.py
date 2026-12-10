@@ -302,6 +302,7 @@ class ProactiveConfigStore:
             "topic_last_sent": {},
             "last_proactive_message": None,
             "last_defer": None,
+            "reported_completed_task_ids": [],
         }
 
     def load_state(self, tz_name: str = "Asia/Shanghai") -> dict[str, Any]:
@@ -324,6 +325,8 @@ class ProactiveConfigStore:
             state["triggered_slots_today"] = []
         if not isinstance(state.get("topic_last_sent"), dict):
             state["topic_last_sent"] = {}
+        if not isinstance(state.get("reported_completed_task_ids"), list):
+            state["reported_completed_task_ids"] = []
         return state
 
     def save_state(self, state: dict[str, Any]) -> None:

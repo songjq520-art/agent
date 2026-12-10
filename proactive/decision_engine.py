@@ -499,6 +499,8 @@ class ProactiveDecisionEngine:
                 )
                 return result
 
+            completed_task_ids = ctx.completed_authorized_task_ids()
+
             # 影子模式：保留 action="send" 与拟发全文落判断日志，不签发发送凭证、不真发
             if config.shadow_mode:
                 result = DecisionResult(
@@ -512,6 +514,7 @@ class ProactiveDecisionEngine:
                     shadow_mode=True,
                     stage="stage2",
                     approved_message=None,
+                    completed_task_ids=completed_task_ids,
                 )
                 return result
 
@@ -535,6 +538,7 @@ class ProactiveDecisionEngine:
                 shadow_mode=False,
                 stage="stage2",
                 approved_message=approved,
+                completed_task_ids=completed_task_ids,
             )
             return result
         finally:
