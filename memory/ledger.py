@@ -36,6 +36,7 @@
 import hashlib
 import json
 import os
+import tempfile
 import threading
 from pathlib import Path
 
@@ -161,32 +162,107 @@ def read_events(path):
     return events, {"truncated": truncated, "bad_lines": bad_lines}
 
 
-def verify_ledger(path):
+def _atomic_write_text(path, content):
+    """写唯一临时文件 + flush + os.fsync + os.replace 原子替换（P0-6）。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _invalidate_last_seq_cache(path):
+    """失效指定账本路径的进程内 seq 缓存（重写/截断后调用，P0-6）。"""
+    key = str(Path(path))
+    with _LAST_SEQ_CACHE_LOCK:
+        _LAST_SEQ_CACHE.pop(key, None)
+        _LAST_SEQ_CACHE.pop(str(path), None)
+
+
+def verify_ledger(path, snapshot_path=None):
     """查账本：序号缺没缺、最后一行写没写完、有没有坏行。
 
     返回 {"ok", "events", "seq_max", "gaps", "truncated", "bad_lines"}。
-    ok 只在“序号连续、没残行、没坏行”时为 True；有缺口也不抛异常，
-    缺口列出来、调用方按死规矩补（见 Mem0Store.reconcile_ledger_index）。
-    序号缺口的意思：某几行事件丢了（不是索引缺，是账本本身缺）——
-    这种事不该发生，查出来是给自检技能留的口子（自检以后再加）。
+    ok 只在“序号连续、没残行、没坏行（且传入 snapshot_path 时快照一致）”时为 True；
+    若排序后首条事件为合法 snapshot 标记（snapshot_seq 为非负整数且
+    seq == snapshot_seq + 1），连续性基线从 snapshot_seq + 1 起算，
+    不再把已归档进快照的 1..snapshot_seq 误报为缺口（P0-6）。
     """
     events, info = read_events(path)
-    seqs = [e["seq"] for e in events if isinstance(e.get("seq"), int)]
+    seqs = [
+        e["seq"]
+        for e in events
+        if isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool)
+    ]
     gaps = []
+    snapshot_ok = True
     if seqs:
         seq_max = max(seqs)
-        expected = set(range(1, seq_max + 1))
+        start_seq = 1
+        first = events[0]
+        if (
+            first.get("type") == LEDGER_EVENT_SNAPSHOT
+            and isinstance(first.get("snapshot_seq"), int)
+            and not isinstance(first.get("snapshot_seq"), bool)
+            and first["snapshot_seq"] >= 0
+            and first.get("seq") == first["snapshot_seq"] + 1
+        ):
+            start_seq = first["snapshot_seq"] + 1
+            if snapshot_path is not None:
+                try:
+                    snap = read_snapshot(snapshot_path)
+                    if (
+                        snap is None
+                        or snap.get("snapshot_seq") != first["snapshot_seq"]
+                    ):
+                        snapshot_ok = False
+                except Exception:
+                    snapshot_ok = False
+        expected = set(range(start_seq, seq_max + 1))
         gaps = sorted(expected - set(seqs))
     else:
         seq_max = 0
     return {
-        "ok": not gaps and not info["truncated"] and info["bad_lines"] == 0,
+        "ok": (
+            not gaps
+            and not info["truncated"]
+            and info["bad_lines"] == 0
+            and snapshot_ok
+        ),
         "events": len(events),
         "seq_max": seq_max,
         "gaps": gaps,
         "truncated": info["truncated"],
         "bad_lines": info["bad_lines"],
     }
+
+
+def _repair_ledger_unlocked(path):
+    """repair_ledger 的无锁内部实现（调用方须已持有 _APPEND_LOCK，P0-6）。"""
+    path = Path(path)
+    lines, truncated = _read_lines(path)
+    if not truncated:
+        return {"repaired": False, "dropped": 0}
+    dropped = 1
+    _atomic_write_text(
+        path, "\n".join(lines) + ("\n" if lines else "")
+    )
+    _invalidate_last_seq_cache(path)
+    return {"repaired": True, "dropped": dropped}
 
 
 def repair_ledger(path):
@@ -196,15 +272,8 @@ def repair_ledger(path):
     坏行（JSON 解析不出的整行）不自动修——那可能是写坏了，也可能是
     人为改的，自动扔了就死无对证，留给 BOOS 定。
     """
-    path = Path(path)
-    lines, truncated = _read_lines(path)
-    if not truncated:
-        return {"repaired": False, "dropped": 0}
-    dropped = 1
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    os.replace(tmp, path)
-    return {"repaired": True, "dropped": dropped}
+    with _APPEND_LOCK:
+        return _repair_ledger_unlocked(path)
 
 
 # append 序号缓存（A+B 第 5 包·杂项 5，2026-12-06）：以前每次
@@ -718,11 +787,9 @@ def write_snapshot(path, state, seq_max):
         "inferences": (state or {}).get("inferences") or {},
     }
     payload["checksum"] = snapshot_checksum(payload)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        path, json.dumps(payload, ensure_ascii=False, indent=2)
     )
-    os.replace(tmp, path)
     return str(path)
 
 
@@ -756,11 +823,9 @@ def write_snapshot_raw(path, payload):
         raise ValueError("快照校验和对不上，快照可能坏了。")
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    _atomic_write_text(
+        path, json.dumps(payload, ensure_ascii=False, indent=2)
     )
-    os.replace(tmp, path)
     return str(path)
 
 
@@ -789,36 +854,46 @@ def load_ledger_state(ledger_path, snapshot_path):
 def compact_ledger(ledger_path, snapshot_path):
     """一年压缩一次：把账本压成快照（原话都在快照里），账本截断。
 
-    步骤：读全部事件 → 折叠成当前状态 → 写快照（带校验和）→ 账本
-    重写成只剩一行 snapshot 标记（seq 接着往下走，不断档）。
-    压之前先修残行（repair_ledger）：写一半的那行不算数，别把它
-    压进快照里。返回 {"snapshot_path", "snapshot_seq",
-    "events_archived", "truncated"}。
-    压完就不用删了——快照就是档案；真想删记忆还是等 BOOS 亲口说，
-    压缩本身不删任何记忆。
+    步骤：在 _APPEND_LOCK 保护下修残行 → 读全部事件 → 如有既有快照则先校验并
+    加载为底子 → 折叠合并当前状态 → fsync 原子写快照（带校验和）→ 账本
+    fsync 原子重写成只剩一行 snapshot 标记（seq 接着往下走，不断档）→ 刷新
+    进程内 seq 缓存（P0-6）。
+    返回 {"snapshot_path", "snapshot_seq", "events_archived", "truncated"}。
     """
     ledger_path = Path(ledger_path)
-    repaired = repair_ledger(ledger_path)
-    events, _info = read_events(ledger_path)
-    if _info.get("bad_lines"):
-        # 坏行是解析不出的整行事件：压进快照等于静默丢事
-        # 件、还把账本截成一行无从恢复——拒绝压缩，留给
-        # 人工处置（补修 H3 复查 F2）。
-        raise ValueError(
-            "账本有坏行（%s 行），拒绝压缩" % _info.get("bad_lines")
+    snapshot_path = Path(snapshot_path)
+    with _APPEND_LOCK:
+        repaired = _repair_ledger_unlocked(ledger_path)
+        events, _info = read_events(ledger_path)
+        if _info.get("bad_lines"):
+            # 坏行是解析不出的整行事件：压进快照等于静默丢事
+            # 件、还把账本截成一行无从恢复——拒绝压缩，留给
+            # 人工处置（补修 H3 复查 F2）。
+            raise ValueError(
+                "账本有坏行（%s 行），拒绝压缩" % _info.get("bad_lines")
+            )
+        has_snapshot_marker = any(
+            e.get("type") == LEDGER_EVENT_SNAPSHOT for e in events
         )
-    state = resolve_state(events)
-    seq_max = state["seq_max"]
-    write_snapshot(snapshot_path, state, seq_max)
-    marker = {
-        "type": LEDGER_EVENT_SNAPSHOT,
-        "snapshot_seq": seq_max,
-        "seq": seq_max + 1,
-        "ts": _now_iso(),
-    }
-    tmp = ledger_path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(marker, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, ledger_path)
+        existing_snapshot = None
+        if has_snapshot_marker or snapshot_path.exists():
+            # 若已有快照校验和损坏，read_snapshot 直接抛 ValueError 终止，绝不覆盖。
+            existing_snapshot = read_snapshot(snapshot_path)
+            if has_snapshot_marker and existing_snapshot is None:
+                raise ValueError("账本含 snapshot 标记但快照文件缺失，拒绝压缩。")
+        state = resolve_state(events, snapshot=existing_snapshot)
+        seq_max = state["seq_max"]
+        write_snapshot(snapshot_path, state, seq_max)
+        marker = {
+            "type": LEDGER_EVENT_SNAPSHOT,
+            "snapshot_seq": seq_max,
+            "seq": seq_max + 1,
+            "ts": _now_iso(),
+        }
+        _atomic_write_text(
+            ledger_path, json.dumps(marker, ensure_ascii=False) + "\n"
+        )
+        _invalidate_last_seq_cache(ledger_path)
     return {
         "snapshot_path": str(snapshot_path),
         "snapshot_seq": seq_max,
