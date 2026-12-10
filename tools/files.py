@@ -31,6 +31,8 @@ from tools.permissions import (
     _encode_backup_name,
     _is_env_file,
     _is_secret_blocked,
+    _is_under_special_dir,
+    classify_effective_sensitivity,
     classify_path,
     confirmation_scope_for_file,
     resolve_confirmation,
@@ -129,15 +131,19 @@ class Workspace:
 
     def _backup(self, path, rel_path):
         """覆盖/改之前，把原文件备份到 .backups/，只留最近 5 份。
-        密钥文件和 .env 不备份——备份就是一份能读的密钥副本，
-        反而成了漏密钥的口子。返回 (备份路径或 None, 是否因密钥跳过备份)。"""
+        密钥文件和 .env（及其任意 trash/backups 派生副本）不备份——备份就是
+        一份能读的密钥副本，反而成了漏密钥的口子（P0-2）。
+        返回 (备份路径或 None, 是否因密钥跳过备份)。"""
+        if classify_effective_sensitivity(self.root, rel_path) is not None:
+            return None, True
         try:
-            relative = path.relative_to(self.root)
-        except ValueError:
-            relative = path
-        if _is_secret_blocked(relative) or _is_env_file(relative):
+            if classify_effective_sensitivity(self.root, path) is not None:
+                return None, True
+        except PermissionDenied:
             return None, True
         backup_dir = self.root / ".backups"
+        if backup_dir.exists() or backup_dir.is_symlink():
+            resolve_in_workspace(self.root, ".backups")
         backup_dir.mkdir(parents=True, exist_ok=True)
         # 备份名里的路径用 %2F 式转义（_encode_backup_name）：以前是把 /
         # 换成 __，a/b.txt 和字面就叫 a__b.txt 的文件会撞同一个备份名。
@@ -358,8 +364,11 @@ class Workspace:
         path = resolve_in_workspace(self.root, rel_path)
         if path == self.root:
             raise ToolError("不能删工作区根目录本身")
-        if path.parent == self.root and path.name.lower() in (".backups", ".trash", ".audit"):
-            raise ToolError(f"不能删 {path.name} 目录本身")
+        if (
+            (path.parent == self.root and path.name.lower() in (".backups", ".trash", ".audit"))
+            or (raw.parent == self.root and raw.name.lower() in (".backups", ".trash", ".audit"))
+        ):
+            raise ToolError(f"不能删 {raw.name if raw.parent == self.root else path.name} 目录本身")
         # 5 号：先看没解析过的原始路径是不是符号链接——resolve 会把链接
         # 解析成目标路径，再 unlink/rmtree 删的就是目标（实测：链接还在，
         # 目标文件没了）。是链接就只删链接本身，不动目标；指着目录的链接
@@ -367,21 +376,10 @@ class Workspace:
         # resolve_link_parent_in_workspace 拦住工作区外的链接本体（P0-3）。
         is_link = raw.is_symlink()
         if not permanent:
-            in_trash = False
-            try:
-                rel_resolved = path.relative_to(self.root)
-                if rel_resolved.parts and rel_resolved.parts[0].lower() == ".trash":
-                    in_trash = True
-            except ValueError:
-                pass
-            if is_link:
-                try:
-                    rel_raw = raw.relative_to(self.root)
-                    if rel_raw.parts and rel_raw.parts[0].lower() == ".trash":
-                        in_trash = True
-                except ValueError:
-                    pass
-            if in_trash:
+            trash_dir = self.root / ".trash"
+            if trash_dir.exists() or trash_dir.is_symlink():
+                resolve_in_workspace(self.root, ".trash")
+            if _is_under_special_dir(self.root, rel_path, ".trash"):
                 raise ToolError(
                     f"文件已在回收站 .trash/ 内，禁止再次移入回收站（请恢复或显式 permanent=True 彻底删除）：{rel_path}"
                 )

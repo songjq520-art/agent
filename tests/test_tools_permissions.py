@@ -528,3 +528,61 @@ def test_nested_trash_env_blocked_for_read_and_edit(tmp_path):
         assert not allowed, (nested, action)
         assert "次" not in reason
 
+
+def test_effective_path_fixed_point_nested_trash_backups_combinations(tmp_path):
+    """P0-2 补修：嵌套 trash/backups/后缀组合全部收敛到真实受保护目标，普通文件不误伤。"""
+    from tools.permissions import _encode_backup_name
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    ts1 = "20261210T000000000000"
+    ts2 = "20261210T000001000000"
+    ts3 = "20261210T000002000000"
+
+    trash_env = f".trash/.env_{ts1}"
+    bak_of_trash_env = f".backups/{_encode_backup_name(trash_env)}_{ts2}.bak"
+    bak_of_bak_of_trash = (
+        f".backups/{_encode_backup_name(bak_of_trash_env)}_{ts3}.bak"
+    )
+    win_trash_env = f".trash\\.env_{ts1}"
+    bak_of_win_trash_env = f".backups/{_encode_backup_name(win_trash_env)}_{ts2}.bak"
+    dotdot_trash_env = f"sub/../.trash/.env_{ts1}"
+    bak_of_dotdot_trash = f".backups/{_encode_backup_name(dotdot_trash_env)}_{ts2}.bak"
+
+    env_derived_cases = [
+        bak_of_trash_env,
+        bak_of_bak_of_trash,
+        bak_of_win_trash_env,
+        bak_of_dotdot_trash,
+        f".trash/.env_{ts1}.bak_{ts2}",
+        f".trash/.backups_{ts1}/.env_{ts2}.bak",
+        f".trash/.envrc_{ts1}_{ts2}",
+        f".backups/{_encode_backup_name(f'.trash/.env.local_{ts1}')}_{ts2}.bak",
+    ]
+    for rel in env_derived_cases:
+        for action in ("read", "edit"):
+            allowed, reason = classify_path(root, rel, action)
+            assert not allowed, (rel, action, reason)
+            assert "次" not in reason
+
+    secret_derived_cases = [
+        f".backups/{_encode_backup_name(f'.trash/key.pem_{ts1}')}_{ts2}.bak",
+        f".trash/cert.key_{ts1}.bak_{ts2}",
+        f".trash/.git_{ts1}/config",
+    ]
+    for rel in secret_derived_cases:
+        for action in ("read", "write", "edit", "delete"):
+            allowed, reason = classify_path(root, rel, action)
+            assert not allowed, (rel, action, reason)
+
+    normal_cases = [
+        f".backups/{_encode_backup_name(f'.trash/notes.txt_{ts1}')}_{ts2}.bak",
+        f".trash/notes.txt_{ts1}",
+        f"notes_{ts1}.txt",
+    ]
+    for rel in normal_cases:
+        for action in ("read", "write", "edit"):
+            allowed, reason = classify_path(root, rel, action)
+            assert allowed, (rel, action, reason)
+
+

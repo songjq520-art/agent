@@ -21,15 +21,27 @@ def ws(tmp_path):
     return Workspace(root, audit_log=AuditLog(root / ".audit" / "audit.log"))
 
 
-def _symlink_or_skip(link, target):
+def _symlink_or_skip(link, target, target_is_directory=False):
     """建符号链接；建不起来就跳过，不算失败。
     Windows 普通用户没开开发者模式时，建符号链接报 WinError 1314
     （客户端没有所需的特权）——是这台机器缺权限，不是代码坏了。
     安全断言本身不动，能建链接的机器上照常测。"""
     try:
-        link.symlink_to(target)
+        link.symlink_to(target, target_is_directory=target_is_directory)
     except OSError as exc:
         pytest.skip(f"建符号链接要管理员权限或开发者模式：{exc}")
+
+
+def _junction_or_skip(link, target):
+    """在 Windows 上建目录 junction；非 Windows 或失败时如实跳过。"""
+    if os.name != "nt":
+        pytest.skip("NTFS junction 仅适用于 Windows")
+    try:
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    except (ImportError, AttributeError, OSError) as exc:
+        pytest.skip(f"无法创建 NTFS junction：{exc}")
 
 
 def test_write_read_round_trip(ws):
@@ -413,6 +425,155 @@ def test_edit_text_confirms_before_matching_content(ws):
         ws.edit_text("note.txt", "missing-string", "x", confirmed=False)
     with pytest.raises(NeedsConfirmation):
         ws.edit_text("note.txt", "alpha", "x", confirmed=False)
+
+
+def test_delete_env_then_overwrite_trash_creates_no_backup_and_unreadable(ws):
+    """P0-2 补修：堵死 delete .env -> write_text 覆写 .trash/.env_<ts> -> 自动备份明文读出链。"""
+    fake_secret = "FAKE_API_KEY=demo-secret-value-998877"
+    ws.write_text(".env", fake_secret + "\n", confirmed=True)
+    deleted = ws.delete(".env", permanent=False, confirmed=True)
+    trashed_rel = f".trash/{Path(deleted['destination']).name}"
+
+    out = ws.write_text(trashed_rel, "REPLACED=1\n", overwrite=True, confirmed=True)
+    assert out["backup"] is None
+    backups = list((ws.root / ".backups").rglob("*")) if (ws.root / ".backups").exists() else []
+    assert backups == []
+    # 确认审计与任何可读产物中不含假密钥原文
+    for b in backups:
+        if b.is_file():
+            assert fake_secret not in b.read_text(encoding="utf-8", errors="ignore")
+
+    with pytest.raises(PermissionDenied) as r_exc:
+        ws.read_text(trashed_rel)
+    assert fake_secret not in str(r_exc.value)
+
+    with pytest.raises(PermissionDenied) as e_exc:
+        ws.edit_text(trashed_rel, "REPLACED", "X", confirmed=True)
+    assert "次" not in str(e_exc.value)
+    assert "REPLACED" not in str(e_exc.value)
+
+
+def test_preexisting_nested_env_backup_unreadable_and_no_rebackup(ws):
+    """P0-2 补修：即使已有 .trash/.env_<ts> 的 .backups 副本或 .backups 进回收站，也不可读、不可 edit、不生成新备份。"""
+    from tools.permissions import _encode_backup_name
+
+    fake_secret = "FAKE_TOKEN=nested-demo-445566"
+    ts1 = "20261210T000000000000"
+    ts2 = "20261210T000001000000"
+    backup_dir = ws.root / ".backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    nested_bak_name = f"{_encode_backup_name(f'.trash/.env_{ts1}')}_{ts2}.bak"
+    nested_bak_rel = f".backups/{nested_bak_name}"
+    (backup_dir / nested_bak_name).write_text(fake_secret + "\n", encoding="utf-8")
+
+    trash_dir = ws.root / ".trash"
+    trash_dir.mkdir(parents=True, exist_ok=True)
+    trashed_bak_rel = f".trash/.env_{ts1}.bak_{ts2}"
+    (trash_dir / f".env_{ts1}.bak_{ts2}").write_text(fake_secret + "\n", encoding="utf-8")
+
+    for rel in (nested_bak_rel, trashed_bak_rel):
+        with pytest.raises(PermissionDenied) as r_exc:
+            ws.read_text(rel)
+        assert fake_secret not in str(r_exc.value)
+        with pytest.raises(PermissionDenied) as e_exc:
+            ws.edit_text(rel, fake_secret, "x", confirmed=True)
+        assert "次" not in str(e_exc.value)
+        assert fake_secret not in str(e_exc.value)
+        out = ws.write_text(rel, "OVERWRITTEN=1\n", overwrite=True, confirmed=True)
+        assert out["backup"] is None
+
+
+def test_normal_file_delete_overwrite_backup_read_not_harmed(ws):
+    """P0-2 补修对照：普通文件 delete -> overwrite trash -> 备份与读取流程不受误伤。"""
+    ws.write_text("notes.txt", "hello-v1", confirmed=True)
+    deleted = ws.delete("notes.txt", permanent=False, confirmed=True)
+    trashed_rel = f".trash/{Path(deleted['destination']).name}"
+    out = ws.write_text(trashed_rel, "hello-v2", overwrite=True, confirmed=True)
+    assert out["backup"] is not None
+    backup_rel = f".backups/{Path(out['backup']).name}"
+    assert ws.read_text(trashed_rel)["lines"] == ["hello-v2"]
+    assert ws.read_text(backup_rel)["lines"] == ["hello-v1"]
+    ws.edit_text(trashed_rel, "hello-v2", "hello-v3", confirmed=True)
+    assert ws.read_text(trashed_rel)["lines"] == ["hello-v3"]
+
+
+def _assert_linked_special_dirs_block_env(ws, link_maker):
+    from tools.permissions import _encode_backup_name
+
+    fake_secret = "FAKE_LINKED_KEY=linked-secret-112233"
+    real_trash = ws.root / "real_trash"
+    real_backups = ws.root / "real_backups"
+    real_trash.mkdir()
+    real_backups.mkdir()
+    link_maker(ws.root / ".trash", real_trash)
+    link_maker(ws.root / ".backups", real_backups)
+
+    ws.write_text(".env", fake_secret + "\n", confirmed=True)
+    deleted = ws.delete(".env", permanent=False, confirmed=True)
+    trashed_name = Path(deleted["destination"]).name
+
+    for rel in (f".trash/{trashed_name}", f"real_trash/{trashed_name}"):
+        with pytest.raises(PermissionDenied):
+            ws.read_text(rel)
+        with pytest.raises(PermissionDenied) as e_exc:
+            ws.edit_text(rel, fake_secret, "x", confirmed=True)
+        assert "次" not in str(e_exc.value)
+        assert fake_secret not in str(e_exc.value)
+        with pytest.raises(ToolError, match="回收站"):
+            ws.delete(rel, permanent=False, confirmed=True)
+
+    out = ws.write_text(f"real_trash/{trashed_name}", "NEW=1\n", overwrite=True, confirmed=True)
+    assert out["backup"] is None
+    assert list(real_backups.rglob("*")) == []
+
+    # 即使 real_backups 里已有派生备份，经由 .backups 或 real_backups 均不可读/不可 edit
+    ts2 = "20261210T000001000000"
+    bak1 = f".env_{ts2}.bak"
+    bak2 = f"{_encode_backup_name(f'real_trash/{trashed_name}')}_{ts2}.bak"
+    (real_backups / bak1).write_text(fake_secret + "\n", encoding="utf-8")
+    (real_backups / bak2).write_text(fake_secret + "\n", encoding="utf-8")
+    for rel in (
+        f".backups/{bak1}",
+        f"real_backups/{bak1}",
+        f".backups/{bak2}",
+        f"real_backups/{bak2}",
+    ):
+        with pytest.raises(PermissionDenied):
+            ws.read_text(rel)
+        with pytest.raises(PermissionDenied):
+            ws.edit_text(rel, fake_secret, "x", confirmed=True)
+
+
+def test_trash_and_backups_junction_cannot_bypass_env_protection(ws):
+    """P0-2 补修：.trash / .backups 为 NTFS junction 时剥离与禁令不得失效。"""
+    _assert_linked_special_dirs_block_env(ws, _junction_or_skip)
+
+
+def test_trash_and_backups_symlink_cannot_bypass_env_protection(ws):
+    """P0-2 补修：.trash / .backups 为目录 symlink 时剥离与禁令不得失效（无权限如实 skip）。"""
+    _assert_linked_special_dirs_block_env(
+        ws, lambda link, target: _symlink_or_skip(link, target, target_is_directory=True)
+    )
+
+
+def test_trash_or_backups_junction_outside_workspace_refused(ws, tmp_path):
+    """P0-2 补修：.trash / .backups 指向工作区外的 junction 时，delete/覆盖备份必须拒绝。"""
+    outside_trash = tmp_path / "outside_trash"
+    outside_backups = tmp_path / "outside_backups"
+    outside_trash.mkdir()
+    outside_backups.mkdir()
+    _junction_or_skip(ws.root / ".trash", outside_trash)
+    _junction_or_skip(ws.root / ".backups", outside_backups)
+
+    ws.write_text("plain.txt", "v1\n", confirmed=True)
+    with pytest.raises(PermissionDenied):
+        ws.write_text("plain.txt", "v2\n", overwrite=True, confirmed=True)
+    assert list(outside_backups.iterdir()) == []
+
+    with pytest.raises(PermissionDenied):
+        ws.delete("plain.txt", permanent=False, confirmed=True)
+    assert list(outside_trash.iterdir()) == []
+    assert (ws.root / "plain.txt").exists()
 
 
 # ---------- P0-3：禁止删除/移动工作区外的符号链接 ----------

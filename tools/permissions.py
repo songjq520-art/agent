@@ -22,6 +22,7 @@
 
 import base64
 import os
+import posixpath
 import re
 import unicodedata
 from pathlib import Path
@@ -157,6 +158,207 @@ def resolve_link_parent_in_workspace(workspace_root, rel_path):
     return raw
 
 
+def _norm_posix_rel(path_str):
+    """把相对路径统一为 POSIX 风格并折叠 . / ..（跨 Windows/Linux 一致）。"""
+    text = str(path_str).replace("\\", "/")
+    norm = posixpath.normpath(text)
+    if norm == ".":
+        return ""
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _special_dir_targets(root):
+    """解析工作区内 .trash / .backups / .audit 的真实目标（含 symlink/junction）。"""
+    targets = {}
+    for name in (".trash", ".backups", ".audit"):
+        special = root / name
+        if not (special.exists() or special.is_symlink()):
+            continue
+        try:
+            real = special.resolve()
+        except OSError:
+            continue
+        if real == root or root in real.parents:
+            rel_posix = (
+                _norm_posix_rel(real.relative_to(root).as_posix())
+                if real != root
+                else ""
+            )
+            targets[name] = (real, rel_posix)
+    return targets
+
+
+def _unwrap_derived_chain(rel_posix, alias_prefixes=None, max_steps=64):
+    """迭代剥离 .backups/、.trash/、备份编码与回收站时间戳，直至不动点（P0-2）。
+
+    返回整条剥离链上经过的所有 Path（含起点与不动点），确保任意中间或最终派生名
+    命中密钥/.env 规则都能被拦截，且受 seen/max_steps 保护必定终止。
+    """
+    current = _norm_posix_rel(rel_posix)
+    chain = []
+    seen = set()
+    derived = False
+    aliases = alias_prefixes or ()
+
+    for _ in range(max_steps):
+        if not current:
+            break
+        chain.append(Path(current))
+        state_key = (current, derived)
+        if state_key in seen:
+            break
+        seen.add(state_key)
+
+        parts = [p for p in current.split("/") if p and p != "."]
+        if not parts:
+            break
+
+        nxt = None
+        next_derived = derived
+
+        # 若当前路径落在 .trash / .backups 的 symlink/junction 真实目标下，
+        # 先映射回规范特殊目录前缀再剥离。
+        low_current = "/".join(p.lower() for p in parts)
+        for prefix_low, special_name in aliases:
+            if low_current == prefix_low:
+                nxt = special_name
+                break
+            if low_current.startswith(prefix_low + "/"):
+                prefix_len = len(prefix_low.split("/"))
+                nxt = _norm_posix_rel("/".join([special_name] + parts[prefix_len:]))
+                break
+
+        if nxt is None and parts[0].lower() == ".backups" and len(parts) >= 2:
+            next_derived = True
+            if len(parts) == 2:
+                orig = _original_from_backup_name(parts[1])
+                if orig is not None:
+                    nxt = _norm_posix_rel(orig)
+            if nxt is None:
+                nxt = _norm_posix_rel("/".join(parts[1:]))
+        elif nxt is None and parts[0].lower() == ".trash" and len(parts) >= 2:
+            next_derived = True
+            orig_head = _original_from_trash_name(parts[1])
+            head = orig_head if orig_head is not None else parts[1]
+            nxt = _norm_posix_rel("/".join([head] + parts[2:]))
+        elif nxt is None and derived:
+            for idx, seg in enumerate(parts):
+                orig = _original_from_backup_name(seg)
+                if orig is None:
+                    orig = _original_from_trash_name(seg)
+                if orig is not None:
+                    replaced = parts[:idx] + [orig] + parts[idx + 1 :]
+                    nxt = _norm_posix_rel("/".join(replaced))
+                    break
+
+        if nxt is None or (nxt == current and next_derived == derived):
+            break
+        current = nxt
+        derived = next_derived
+
+    return chain
+
+
+def effective_relative_paths(workspace_root, rel_path):
+    """收集 rel_path 在工作区内的全部有效相对路径（含解析路径、原始逻辑路径、
+    .trash/.backups 符号链接/junction 映射路径及迭代剥离到不动点的整条链，P0-2）。"""
+    root = Path(workspace_root).resolve()
+    resolved = resolve_in_workspace(root, rel_path)
+    rel_resolved = resolved.relative_to(root)
+
+    candidate = Path(rel_path)
+    raw = Path(
+        os.path.normpath(
+            candidate if candidate.is_absolute() else (root / candidate)
+        )
+    )
+    try:
+        rel_raw = raw.relative_to(root)
+    except ValueError:
+        rel_raw = None
+
+    special_targets = _special_dir_targets(root)
+    alias_prefixes = []
+    for name in (".trash", ".backups"):
+        entry = special_targets.get(name)
+        if entry is not None:
+            _real, rel_posix = entry
+            if rel_posix and rel_posix.lower() != name:
+                alias_prefixes.append((rel_posix.lower(), name))
+    alias_prefixes.sort(key=lambda item: len(item[0]), reverse=True)
+
+    seeds = []
+    for p in (rel_resolved, rel_raw):
+        if p is not None:
+            posix = _norm_posix_rel(p.as_posix())
+            if posix and posix not in seeds:
+                seeds.append(posix)
+
+    for name in (".trash", ".backups"):
+        entry = special_targets.get(name)
+        if entry is None:
+            continue
+        special_real, _rel_posix = entry
+        if resolved != special_real and special_real in resolved.parents:
+            tail = resolved.relative_to(special_real)
+            mapped = _norm_posix_rel(f"{name}/{tail.as_posix()}")
+            if mapped and mapped not in seeds:
+                seeds.append(mapped)
+
+    all_paths = []
+    seen_str = set()
+    for seed in seeds:
+        for p in _unwrap_derived_chain(seed, alias_prefixes=alias_prefixes):
+            key = p.as_posix().lower()
+            if key not in seen_str:
+                seen_str.add(key)
+                all_paths.append(p)
+    return all_paths
+
+
+def classify_effective_sensitivity(workspace_root, rel_path):
+    """按不动点有效路径判断目标是否为密钥或 .env 类派生文件（P0-2）。
+
+    classify_path 与 tools/files.py 的 _backup 共用本判定，杜绝两处口径分叉。
+    返回 "secret" / "env" / None。
+    """
+    paths = effective_relative_paths(workspace_root, rel_path)
+    if any(_is_secret_blocked(p) for p in paths):
+        return "secret"
+    if any(_is_env_file(p) for p in paths):
+        return "env"
+    return None
+
+
+def _is_under_special_dir(workspace_root, rel_path, special_name):
+    """判断路径（含原始逻辑路径及 symlink/junction 解析目标）是否落在指定特殊目录下。"""
+    root = Path(workspace_root).resolve()
+    resolved = resolve_in_workspace(root, rel_path)
+    rel_resolved = resolved.relative_to(root)
+    if rel_resolved.parts and rel_resolved.parts[0].lower() == special_name:
+        return True
+    candidate = Path(rel_path)
+    raw = Path(
+        os.path.normpath(
+            candidate if candidate.is_absolute() else (root / candidate)
+        )
+    )
+    try:
+        rel_raw = raw.relative_to(root)
+    except ValueError:
+        rel_raw = None
+    if rel_raw is not None and rel_raw.parts and rel_raw.parts[0].lower() == special_name:
+        return True
+    entry = _special_dir_targets(root).get(special_name)
+    if entry is not None:
+        special_real, rel_posix = entry
+        if rel_posix and (resolved == special_real or special_real in resolved.parents):
+            return True
+    return False
+
+
 def classify_path(workspace_root, rel_path, action):
     """判断一个文件操作允不允许：返回 (allowed, reason)。
 
@@ -167,41 +369,22 @@ def classify_path(workspace_root, rel_path, action):
       3. .env 类文件 → 只写不读：读/改（edit）拒绝，覆写（write）/删允许。
       4. .audit/ 目录 → 只读不写：审计日志不能用文件工具直接改。
       5. 其他 → 允许。
-    密钥/.env 的判断看解析后的真实路径（工作区里的相对部分），
-    不只看用户输入的名字——不然工作区里放一个指到 .env 的符号链接，
-    读链接名就把 .env 读出来了。备份文件（.backups/ 下的 .bak）
-    按它备份的原文件来判断，免得 .env 的备份成了漏密钥的口子；
-    回收站文件（.trash/ 下改名成 <原名>_<时间戳> 的）同理按原名
-    判断，免得 .env 删进回收站改个名就能读回。
+    密钥/.env 的判断走 classify_effective_sensitivity：对解析路径、原始逻辑路径
+    及 .trash/.backups 符号链接/junction 映射路径迭代剥离到不动点，堵死嵌套
+    trash/backups/后缀组合绕过（P0-2）。
     """
     try:
-        resolved = resolve_in_workspace(workspace_root, rel_path)
+        sensitivity = classify_effective_sensitivity(workspace_root, rel_path)
     except PermissionDenied as exc:
         return False, str(exc)
-    root = Path(workspace_root).resolve()
-    try:
-        relative = resolved.relative_to(root)
-    except ValueError:
-        return False, f"路径超出工作区，拒绝：{rel_path}"
-    check_rel = relative
-    if relative.parts and relative.parts[0].lower() == ".backups" and len(relative.parts) == 2:
-        original = _original_from_backup_name(relative.parts[1])
-        if original is not None:
-            check_rel = Path(original)
-    if relative.parts and relative.parts[0].lower() == ".trash" and len(relative.parts) >= 2:
-        # 回收站里的文件按它删除前的原名判断：.env 删进去时被改名
-        # 成 .env_<时间戳>，不还原就认不出是 .env，读回收站副本等于
-        # 把“只写不读”击穿（F1）。目录整体进回收站的，它下面的
-        # 文件也按原目录名还原后判断。
-        original = _original_from_trash_name(relative.parts[1])
-        if original is not None:
-            check_rel = Path(original, *relative.parts[2:])
-    if _is_secret_blocked(check_rel):
+    if sensitivity == "secret":
         return False, f"密钥文件，禁止{action}：{rel_path}"
-    if _is_env_file(check_rel) and action in ("read", "edit"):
+    if sensitivity == "env" and action in ("read", "edit"):
         verb = "读取" if action == "read" else "编辑"
         return False, f".env 文件只写不读，禁止{verb}：{rel_path}"
-    if relative.parts and relative.parts[0].lower() == ".audit" and action in ("write", "edit", "delete"):
+    if action in ("write", "edit", "delete") and _is_under_special_dir(
+        workspace_root, rel_path, ".audit"
+    ):
         return False, "审计日志不可直接改写，请走审计接口"
     return True, ""
 
