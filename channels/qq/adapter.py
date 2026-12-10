@@ -74,6 +74,8 @@ def split_qq_message(text, limit=QQ_SPLIT_LIMIT_CHARS):
     落在围栏里时，前一条末尾补一行 ``` 闭合、后一条开头重开
     围栏（带原语言标记）。短文本原样一条返回。
     """
+    if limit < 1:
+        raise ValueError("limit must be >= 1")
     text = text or ""
     if len(text) <= limit:
         return [text]
@@ -81,6 +83,7 @@ def split_qq_message(text, limit=QQ_SPLIT_LIMIT_CHARS):
     rest = text
     in_fence = False
     opener = None
+    close_suffix = "\n```"
     while len(rest) > limit:
         window = rest[:limit]
         # 候选切点：(content_end, resume_start)。换行候选取窗口里
@@ -113,14 +116,92 @@ def split_qq_message(text, limit=QQ_SPLIT_LIMIT_CHARS):
         part = rest[:content_end]
         now_in_fence, now_opener = _fence_state_after(part, in_fence, opener)
         if now_in_fence:
-            # 切点在围栏里：本条补闭合，下一条重开围栏。
-            part = part + "\n```"
-            rest = now_opener + "\n" + rest[resume:]
-            in_fence, opener = False, None
+            candidate_next_rest = now_opener + "\n" + rest[resume:]
+            trailing_empty_fence = (
+                now_opener is not None
+                and part.split("\n")[-1].strip() == now_opener
+            )
+            # 若本片末尾刚好落在一个刚打开但无正文的围栏头行上，且前面有普通文本，
+            # 退回到该围栏头行之前切开，避免发出空代码块。
+            handled_trailing = False
+            if trailing_empty_fence and part.strip() != now_opener:
+                prev_nl = part.rfind("\n")
+                if prev_nl > 0:
+                    cut_end = prev_nl
+                    while cut_end > 0 and part[cut_end - 1] == "\n":
+                        cut_end -= 1
+                    if cut_end > 0:
+                        part = rest[:cut_end]
+                        next_rest = rest[prev_nl + 1:]
+                        next_in_fence, next_opener = _fence_state_after(
+                            part, in_fence, opener
+                        )
+                        if next_in_fence:
+                            part = part + close_suffix
+                            next_rest = next_opener + "\n" + next_rest
+                            next_in_fence, next_opener = False, None
+                        handled_trailing = True
+            if not handled_trailing:
+                if (
+                    len(candidate_next_rest) >= len(rest)
+                    or part.strip() == now_opener
+                ):
+                    # P0-1：切点仅落到围栏头行或重开后 rest 未缩短时，强制硬切进正文
+                    first_nl = rest.find("\n")
+                    opener_prefix_end = (
+                        first_nl + 1
+                        if (
+                            first_nl != -1
+                            and rest[:first_nl].strip() == now_opener
+                        )
+                        else 0
+                    )
+                    min_hard_end = (
+                        opener_prefix_end + 1
+                        if opener_prefix_end > 0
+                        else len(now_opener) + 2
+                    )
+                    if limit >= min_hard_end:
+                        hard_end = max(min_hard_end, limit - len(close_suffix))
+                        hard_end = min(hard_end, len(rest) - 1)
+                        hard_part = rest[:hard_end]
+                        hard_in_fence, hard_opener = _fence_state_after(
+                            hard_part, in_fence, opener
+                        )
+                        if hard_in_fence:
+                            part = hard_part + close_suffix
+                            next_rest = hard_opener + "\n" + rest[hard_end:]
+                            next_in_fence, next_opener = False, None
+                        else:
+                            part = hard_part
+                            next_rest = rest[hard_end:]
+                            next_in_fence, next_opener = (
+                                hard_in_fence,
+                                hard_opener,
+                            )
+                    else:
+                        # 极小 limit 连围栏头+1 字都装不下：放弃自动重开，直接硬切推进
+                        part = rest[:limit]
+                        next_rest = rest[limit:]
+                        next_in_fence, next_opener = False, None
+                else:
+                    # 切点在围栏里：本条补闭合，下一条重开围栏。
+                    part = part + close_suffix
+                    next_rest = candidate_next_rest
+                    next_in_fence, next_opener = False, None
         else:
-            rest = rest[resume:]
-            in_fence, opener = now_in_fence, now_opener
+            next_rest = rest[resume:]
+            next_in_fence, next_opener = now_in_fence, now_opener
+
+        # 单调递减兜底：从数学上保证每轮 rest 严格缩短，杜绝死循环
+        if len(next_rest) >= len(rest):
+            part = rest[:limit]
+            next_rest = rest[limit:]
+            next_in_fence, next_opener = False, None
+
         parts.append(part)
+        rest = next_rest
+        in_fence, opener = next_in_fence, next_opener
     if rest:
         parts.append(rest)
     return parts

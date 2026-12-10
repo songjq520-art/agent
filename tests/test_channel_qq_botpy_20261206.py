@@ -248,6 +248,34 @@ def test_send_c2c_splits_and_carries_msg_id(tmp_path):
         door.stop()
 
 
+def test_send_c2c_long_single_line_code_fence_no_hang(tmp_path):
+    """P0-1 端到端：BotpyDoor.send 发送超长单行代码块不死循环，正常分条且每条围栏闭合。"""
+    door = _make_door(tmp_path)
+    door.start()
+    try:
+        deadline = time.time() + 5
+        while door._client is None and time.time() < deadline:
+            time.sleep(0.01)
+        payload = "b" * 1500
+        long_code = f"```python\n{payload}\n```"
+        result = door.send(OutboundMessage(
+            channel="qq", chat_type="c2c", target_id="USER_OPENID",
+            text=long_code, reply_to_msg_id="orig-fence"))
+        calls = door._client.api.calls
+        assert len(calls) >= 2
+        for kind, kw in calls:
+            assert kind == "c2c"
+            assert kw["content"].count("```") == 2
+        reconstructed = "".join(
+            kw["content"][len("```python\n") : -len("\n```")]
+            for _, kw in calls
+        )
+        assert reconstructed == payload
+        assert result == {"id": "sent-c2c"}
+    finally:
+        door.stop()
+
+
 def test_send_group_uses_group_openid_and_no_msg_id_when_not_reply(tmp_path):
     door = _make_door(tmp_path)
     door.start()

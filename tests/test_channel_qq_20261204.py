@@ -14,8 +14,10 @@ from channels.qq.adapter import (
     OP_HEARTBEAT,
     OP_IDENTIFY,
     OP_RESUME,
+    QQ_SPLIT_LIMIT_CHARS,
     QQDoor,
     ReconnectNeeded,
+    split_qq_message,
 )
 from channels.qq.config import TOKEN_URL, QQConfig
 from channels.qq.mock_transport import MockTransport
@@ -349,3 +351,61 @@ def test_frame_result_codes(tmp_path):
     )
     assert frame.receive(FakeDoor(), owner_msg) == RESULT_HANDLED
     assert sent[-1].text == "好"
+
+
+# ---------- P0-1：超长单行代码块分条防死循环 ----------
+
+
+def test_split_long_single_line_code_fence_no_infinite_loop():
+    """```python\\n + 1500 个 'a'（无换行无中文句末标点）正常分条、围栏成对闭合且内容完整。"""
+    payload = "a" * 1500
+    text = f"```python\n{payload}\n```"
+    parts = split_qq_message(text)
+    assert len(parts) >= 2
+    for part in parts:
+        assert len(part) <= QQ_SPLIT_LIMIT_CHARS + 20
+        assert part.count("```") == 2, f"围栏未成对闭合：{part[:80]}"
+        assert part.startswith("```python\n")
+        assert part.endswith("\n```")
+    # 剥去各片外层围栏后拼回与原 payload 完全一致
+    reconstructed = "".join(
+        p[len("```python\n") : -len("\n```")] for p in parts
+    )
+    assert reconstructed == payload
+
+
+def test_split_prefix_text_plus_long_single_line_json_fence():
+    """开头普通文字 + 紧跟超长单行 ```json\\n{...} 不死循环且不丢内容。"""
+    body = '{"k":"' + ("x" * 1400) + '"}'
+    text = f"这是接口返回：\n```json\n{body}\n```"
+    parts = split_qq_message(text)
+    assert len(parts) >= 2
+    for part in parts:
+        assert len(part) <= QQ_SPLIT_LIMIT_CHARS + 20
+        assert part.count("```") % 2 == 0
+    combined_no_fences = "".join(
+        line
+        for p in parts
+        for line in p.split("\n")
+        if not line.strip().startswith("```")
+    )
+    assert "这是接口返回：" in combined_no_fences
+    assert body in combined_no_fences
+
+
+@pytest.mark.parametrize("limit", [12, 5, 1])
+def test_split_tiny_limit_never_loops(limit):
+    """极小 limit（含连围栏头都装不下）下绝不死循环或报错，且保留全部字符。"""
+    text = "```python\n" + ("z" * 40) + "\n```"
+    parts = split_qq_message(text, limit=limit)
+    assert len(parts) >= 2
+    assert "".join(parts).count("z") == 40
+
+
+def test_split_malformed_fence_without_newline_never_loops():
+    """极端异常输入：``` 后无换行直接超长字符，也不会增长或死循环。"""
+    text = "```" + ("m" * 1500)
+    parts = split_qq_message(text)
+    assert len(parts) == 2
+    assert "".join(parts) == text
+
