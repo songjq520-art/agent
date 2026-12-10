@@ -1587,7 +1587,9 @@ class SQLiteStore:
             "pending_rebuilt": None,
         }
         try:
-            report["verify"] = _ledger.verify_ledger(self.ledger_path)
+            report["verify"] = _ledger.verify_ledger(
+                self.ledger_path, snapshot_path=self.snapshot_path
+            )
             if not (report["verify"] or {}).get("ok"):
                 logger.error(
                     "启动恢复：账本校验不干净（缺口/残行/坏行）：%s",
@@ -2147,7 +2149,9 @@ class SQLiteStore:
             "pending_rebuilt": None,
         }
         try:
-            report["verify"] = _ledger.verify_ledger(self.ledger_path)
+            report["verify"] = _ledger.verify_ledger(
+                self.ledger_path, snapshot_path=self.snapshot_path
+            )
         except Exception:
             logger.warning("健康复检：账本校验失败。", exc_info=True)
         try:

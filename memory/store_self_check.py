@@ -157,7 +157,10 @@ class _StoreSelfCheckAdapter:
                     "读出的事件集合不全，不拿残缺账本建备份。"
                     % "、".join(parts),
                 }
-            _verdict = _ledger.verify_ledger(self._store.ledger_path)
+            _verdict = _ledger.verify_ledger(
+                self._store.ledger_path,
+                snapshot_path=getattr(self._store, "snapshot_path", None),
+            )
             if _verdict.get("gaps"):
                 return {
                     "ok": False,
@@ -167,6 +170,12 @@ class _StoreSelfCheckAdapter:
                     % "、".join(
                         str(g) for g in _verdict["gaps"]
                     ),
+                }
+            if not _verdict.get("ok"):
+                return {
+                    "ok": False,
+                    "detail": "备份演练没通过：源账本快照标记与快照文件"
+                    "不一致或校验未通过，不拿存疑账本建备份。",
                 }
             backup = _backup.build_backup(items, events)
             with tempfile.TemporaryDirectory() as tmp:

@@ -193,14 +193,61 @@ def _invalidate_last_seq_cache(path):
         _LAST_SEQ_CACHE.pop(str(path), None)
 
 
+def _is_nonneg_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _validate_snapshot_schema(payload):
+    """校验快照字典的必需字段与类型，防空快照/残缺字典混过校验（P0-6 B2）。"""
+    if not isinstance(payload, dict):
+        raise ValueError("快照文件不是字典。")
+    version = payload.get("version")
+    if not (isinstance(version, int) and not isinstance(version, bool) and version >= 1):
+        raise ValueError("快照缺少合法 version 字段。")
+    if not _is_nonneg_int(payload.get("snapshot_seq")):
+        raise ValueError("快照缺少合法 snapshot_seq 字段。")
+    for dict_key in ("by_id", "key_states", "id_to_key", "inferences"):
+        if not isinstance(payload.get(dict_key), dict):
+            raise ValueError(f"快照缺少合法字典字段：{dict_key}")
+    for list_key in ("adds", "relations"):
+        if not isinstance(payload.get(list_key), list):
+            raise ValueError(f"快照缺少合法列表字段：{list_key}")
+    for opt_list_key in ("graph_edges", "skill_events"):
+        if opt_list_key in payload and not isinstance(payload.get(opt_list_key), list):
+            raise ValueError(f"快照字段类型非法：{opt_list_key}")
+    checksum = payload.get("checksum")
+    if not isinstance(checksum, str) or not checksum:
+        raise ValueError("快照缺少校验和。")
+    body = {key: value for key, value in payload.items() if key != "checksum"}
+    if checksum != snapshot_checksum(body):
+        raise ValueError("快照校验和对不上，快照可能坏了。")
+
+
+def _snapshot_state_matches(state, snapshot):
+    """核对折叠态核心状态字段是否与既有快照一致（用于 B1 首次压缩中断后校验）。"""
+    for key in (
+        "by_id",
+        "adds",
+        "relations",
+        "graph_edges",
+        "skill_events",
+        "key_states",
+        "id_to_key",
+        "inferences",
+    ):
+        default = [] if key in ("adds", "relations", "graph_edges", "skill_events") else {}
+        if (state.get(key) or default) != (snapshot.get(key) or default):
+            return False
+    return True
+
+
 def verify_ledger(path, snapshot_path=None):
-    """查账本：序号缺没缺、最后一行写没写完、有没有坏行。
+    """查账本：序号缺没缺、最后一行写没写完、有没有坏行、标记与快照是否一致。
 
     返回 {"ok", "events", "seq_max", "gaps", "truncated", "bad_lines"}。
-    ok 只在“序号连续、没残行、没坏行（且传入 snapshot_path 时快照一致）”时为 True；
-    若排序后首条事件为合法 snapshot 标记（snapshot_seq 为非负整数且
-    seq == snapshot_seq + 1），连续性基线从 snapshot_seq + 1 起算，
-    不再把已归档进快照的 1..snapshot_seq 误报为缺口（P0-6）。
+    ok 只在“序号连续、没残行、没坏行，且存在 snapshot 标记时已提供 snapshot_path
+    并通过标记-快照真校验（位置唯一、seq 连续、快照 schema/checksum/seq 一致）”
+    时为 True（P0-6 B2）。
     """
     events, info = read_events(path)
     seqs = [
@@ -210,32 +257,47 @@ def verify_ledger(path, snapshot_path=None):
     ]
     gaps = []
     snapshot_ok = True
+    markers = [e for e in events if e.get("type") == LEDGER_EVENT_SNAPSHOT]
     if seqs:
         seq_max = max(seqs)
         start_seq = 1
-        first = events[0]
-        if (
-            first.get("type") == LEDGER_EVENT_SNAPSHOT
-            and isinstance(first.get("snapshot_seq"), int)
-            and not isinstance(first.get("snapshot_seq"), bool)
-            and first["snapshot_seq"] >= 0
-            and first.get("seq") == first["snapshot_seq"] + 1
-        ):
-            start_seq = first["snapshot_seq"] + 1
-            if snapshot_path is not None:
-                try:
-                    snap = read_snapshot(snapshot_path)
-                    if (
-                        snap is None
-                        or snap.get("snapshot_seq") != first["snapshot_seq"]
-                    ):
-                        snapshot_ok = False
-                except Exception:
+        if markers:
+            first = events[0]
+            m_snap_seq = first.get("snapshot_seq")
+            m_checksum = first.get("snapshot_checksum")
+            if (
+                len(markers) != 1
+                or first is not markers[0]
+                or not _is_nonneg_int(m_snap_seq)
+                or first.get("seq") != m_snap_seq + 1
+                or not isinstance(m_checksum, str)
+                or not m_checksum
+            ):
+                snapshot_ok = False
+            else:
+                start_seq = m_snap_seq + 1
+                if snapshot_path is None:
                     snapshot_ok = False
+                else:
+                    try:
+                        snap = read_snapshot(snapshot_path)
+                        if (
+                            snap is None
+                            or not _is_nonneg_int(snap.get("snapshot_seq"))
+                            or snap.get("snapshot_seq") != m_snap_seq
+                            or snap.get("checksum") != m_checksum
+                        ):
+                            snapshot_ok = False
+                    except Exception:
+                        snapshot_ok = False
+        if min(seqs) < start_seq or len(set(seqs)) != len(seqs):
+            snapshot_ok = False
         expected = set(range(start_seq, seq_max + 1))
         gaps = sorted(expected - set(seqs))
     else:
         seq_max = 0
+        if markers:
+            snapshot_ok = False
     return {
         "ok": (
             not gaps
@@ -444,6 +506,7 @@ def resolve_state(events, snapshot=None):
     last_touched = {}
     seq_max = 0
     snapshot_seq = None
+    snap_cutoff = None
     if snapshot is not None:
         snapshot_seq = snapshot.get("snapshot_seq")
         for mem_id, entry in (snapshot.get("by_id") or {}).items():
@@ -464,10 +527,16 @@ def resolve_state(events, snapshot=None):
             inferences[key] = dict(entry)
         for _tid, _ts in (snapshot.get("last_touched") or {}).items():
             last_touched[_tid] = _ts
-        if isinstance(snapshot_seq, int):
+        if _is_nonneg_int(snapshot_seq):
             seq_max = snapshot_seq
+            snap_cutoff = snapshot_seq
     for event in events or []:
-        seq = event.get("seq") if isinstance(event.get("seq"), int) else 0
+        raw_seq = event.get("seq")
+        has_int_seq = isinstance(raw_seq, int) and not isinstance(raw_seq, bool)
+        if snap_cutoff is not None and has_int_seq and raw_seq <= snap_cutoff:
+            # P0-6 B1：已归档进快照的 seq 不重复折叠，保证两写间崩溃后重试幂等。
+            continue
+        seq = raw_seq if has_int_seq else 0
         seq_max = max(seq_max, seq)
         etype = event.get("type")
         mem_id = event.get("memory_id")
@@ -763,14 +832,10 @@ def snapshot_checksum(payload):
 
 
 
-def write_snapshot(path, state, seq_max):
-    """把算好的状态写成快照（原子写：临时文件 + 替换）。
-
-    快照里有：截止序号 snapshot_seq、by_id 状态、全部原话档案 adds、
-    关系 relations、原话状态 key_states、id 到原话的映射 id_to_key、
-    推断档案 inferences、写快照的时间；最后附 checksum，读的时候验。
-    原话都在快照里——压完账本截断了，快照就是档案。
-    返回快照文件路径（字符串）。"""
+def _write_snapshot_with_checksum(
+    path, state, seq_max, parent_snapshot_seq=None, parent_checksum=None
+):
+    """内部原子写快照并返回 (路径字符串, checksum)。"""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -786,27 +851,38 @@ def write_snapshot(path, state, seq_max):
         "id_to_key": (state or {}).get("id_to_key") or {},
         "inferences": (state or {}).get("inferences") or {},
     }
-    payload["checksum"] = snapshot_checksum(payload)
+    if parent_checksum is not None:
+        payload["parent_snapshot_seq"] = parent_snapshot_seq
+        payload["parent_checksum"] = parent_checksum
+    checksum = snapshot_checksum(payload)
+    payload["checksum"] = checksum
     _atomic_write_text(
         path, json.dumps(payload, ensure_ascii=False, indent=2)
     )
-    return str(path)
+    return str(path), checksum
+
+
+def write_snapshot(path, state, seq_max):
+    """把算好的状态写成快照（原子写：临时文件 + 替换）。
+
+    快照里有：截止序号 snapshot_seq、by_id 状态、全部原话档案 adds、
+    关系 relations、原话状态 key_states、id 到原话的映射 id_to_key、
+    推断档案 inferences、写快照的时间；最后附 checksum，读的时候验。
+    原话都在快照里——压完账本截断了，快照就是档案。
+    返回快照文件路径（字符串）。"""
+    path_str, _checksum = _write_snapshot_with_checksum(path, state, seq_max)
+    return path_str
 
 
 def read_snapshot(path):
-    """读快照并验校验和：对不上就抛 ValueError，不悄悄认一个坏快照。
+    """读快照并验 schema 与校验和：对不上就抛 ValueError，不悄悄认一个空/坏快照。
 
     文件不存在返回 None（还没压过快照）。"""
     path = Path(path)
     if not path.exists():
         return None
     payload = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(payload, dict):
-        raise ValueError("快照文件不是字典。")
-    checksum = payload.get("checksum")
-    body = {key: value for key, value in payload.items() if key != "checksum"}
-    if checksum != snapshot_checksum(body):
-        raise ValueError("快照校验和对不上，快照可能坏了。")
+    _validate_snapshot_schema(payload)
     return payload
 
 
@@ -854,16 +930,17 @@ def load_ledger_state(ledger_path, snapshot_path):
 def compact_ledger(ledger_path, snapshot_path):
     """一年压缩一次：把账本压成快照（原话都在快照里），账本截断。
 
-    步骤：在 _APPEND_LOCK 保护下修残行 → 读全部事件 → 如有既有快照则先校验并
-    加载为底子 → 折叠合并当前状态 → fsync 原子写快照（带校验和）→ 账本
-    fsync 原子重写成只剩一行 snapshot 标记（seq 接着往下走，不断档）→ 刷新
-    进程内 seq 缓存（P0-6）。
+    步骤（P0-6 B1/B2/B4）：
+    在 _APPEND_LOCK 保护下先只读验账本（拒坏行、拒缺口、验标记-快照一致性，
+    失败前不修残行、不写快照、不截断原账本）→ 识别并幂等恢复两写间崩溃态
+    （跳过 seq <= snapshot_seq，不重复历史）→ 修末尾残行 → 折叠合并当前状态 →
+    fsync 原子写快照（带校验和与父快照链）→ 账本 fsync 原子重写成带
+    snapshot_checksum 的单行 snapshot 标记 → 刷新进程内 seq 缓存。
     返回 {"snapshot_path", "snapshot_seq", "events_archived", "truncated"}。
     """
     ledger_path = Path(ledger_path)
     snapshot_path = Path(snapshot_path)
     with _APPEND_LOCK:
-        repaired = _repair_ledger_unlocked(ledger_path)
         events, _info = read_events(ledger_path)
         if _info.get("bad_lines"):
             # 坏行是解析不出的整行事件：压进快照等于静默丢事
@@ -872,26 +949,106 @@ def compact_ledger(ledger_path, snapshot_path):
             raise ValueError(
                 "账本有坏行（%s 行），拒绝压缩" % _info.get("bad_lines")
             )
-        has_snapshot_marker = any(
-            e.get("type") == LEDGER_EVENT_SNAPSHOT for e in events
-        )
+        markers = [e for e in events if e.get("type") == LEDGER_EVENT_SNAPSHOT]
+        if len(markers) > 1:
+            raise ValueError("账本存在多个 snapshot 标记，拒绝压缩。")
+        if len(markers) == 1 and events[0] is not markers[0]:
+            raise ValueError("snapshot 标记不在账本首条，拒绝压缩。")
+        marker = markers[0] if markers else None
+        if marker is not None:
+            m_snap_seq = marker.get("snapshot_seq")
+            m_checksum = marker.get("snapshot_checksum")
+            if (
+                not _is_nonneg_int(m_snap_seq)
+                or marker.get("seq") != m_snap_seq + 1
+                or not isinstance(m_checksum, str)
+                or not m_checksum
+            ):
+                raise ValueError("snapshot 标记非法或缺少校验和，拒绝压缩。")
+
+        # B4：压缩前验账本序号缺口，有缺口立即拒绝且不截断、不丢缺账证据。
+        start_seq = (marker["snapshot_seq"] + 1) if marker is not None else 1
+        seqs = [
+            e["seq"]
+            for e in events
+            if isinstance(e.get("seq"), int) and not isinstance(e.get("seq"), bool)
+        ]
+        if len(seqs) != len(events):
+            raise ValueError("账本存在缺少有效整数 seq 的事件，拒绝压缩。")
+        if len(set(seqs)) != len(seqs):
+            raise ValueError("账本存在重复 seq，拒绝压缩。")
+        if seqs:
+            if min(seqs) < start_seq:
+                raise ValueError(
+                    "账本存在早于基线序号 %s 的事件，拒绝压缩。" % start_seq
+                )
+            expected = set(range(start_seq, max(seqs) + 1))
+            gaps = sorted(expected - set(seqs))
+            if gaps:
+                raise ValueError("账本存在序号缺口（%s），拒绝压缩。" % gaps)
+
+        # B2 + B1：真校验标记与既有快照一致性，同时识别两写间崩溃后的合法重试。
         existing_snapshot = None
-        if has_snapshot_marker or snapshot_path.exists():
-            # 若已有快照校验和损坏，read_snapshot 直接抛 ValueError 终止，绝不覆盖。
+        parent_snapshot_seq = None
+        parent_checksum = None
+        max_event_seq = max(seqs) if seqs else 0
+        if marker is not None or snapshot_path.exists():
+            # 若已有快照校验和/结构损坏，read_snapshot 直接抛 ValueError 终止，绝不覆盖。
             existing_snapshot = read_snapshot(snapshot_path)
-            if has_snapshot_marker and existing_snapshot is None:
+            if marker is not None and existing_snapshot is None:
                 raise ValueError("账本含 snapshot 标记但快照文件缺失，拒绝压缩。")
+            if marker is not None:
+                m_seq = marker["snapshot_seq"]
+                m_cs = marker["snapshot_checksum"]
+                s_seq = existing_snapshot["snapshot_seq"]
+                s_cs = existing_snapshot["checksum"]
+                if s_seq == m_seq and s_cs == m_cs:
+                    parent_snapshot_seq = s_seq
+                    parent_checksum = s_cs
+                elif (
+                    s_seq > m_seq
+                    and s_seq <= max_event_seq
+                    and existing_snapshot.get("parent_snapshot_seq") == m_seq
+                    and existing_snapshot.get("parent_checksum") == m_cs
+                ):
+                    # B1：上一次二次压缩在写完快照后、重写账本前崩溃，保留父链继续恢复。
+                    parent_snapshot_seq = m_seq
+                    parent_checksum = m_cs
+                else:
+                    raise ValueError("账本 snapshot 标记与快照文件不一致，拒绝压缩。")
+            else:
+                s_seq = existing_snapshot["snapshot_seq"]
+                if s_seq > max_event_seq:
+                    raise ValueError(
+                        "无 snapshot 标记但既有快照 seq 超出账本范围，拒绝压缩。"
+                    )
+                prefix_events = [e for e in events if e["seq"] <= s_seq]
+                prefix_state = resolve_state(prefix_events)
+                if not _snapshot_state_matches(prefix_state, existing_snapshot):
+                    raise ValueError(
+                        "无 snapshot 标记且既有快照与账本前缀不一致，拒绝压缩。"
+                    )
+
+        # 全部前置校验通过后才修末尾残行、写快照、重写账本。
+        repaired = _repair_ledger_unlocked(ledger_path)
         state = resolve_state(events, snapshot=existing_snapshot)
         seq_max = state["seq_max"]
-        write_snapshot(snapshot_path, state, seq_max)
-        marker = {
+        _snap_path_str, snap_checksum = _write_snapshot_with_checksum(
+            snapshot_path,
+            state,
+            seq_max,
+            parent_snapshot_seq=parent_snapshot_seq,
+            parent_checksum=parent_checksum,
+        )
+        new_marker = {
             "type": LEDGER_EVENT_SNAPSHOT,
             "snapshot_seq": seq_max,
+            "snapshot_checksum": snap_checksum,
             "seq": seq_max + 1,
             "ts": _now_iso(),
         }
         _atomic_write_text(
-            ledger_path, json.dumps(marker, ensure_ascii=False) + "\n"
+            ledger_path, json.dumps(new_marker, ensure_ascii=False) + "\n"
         )
         _invalidate_last_seq_cache(ledger_path)
     return {
