@@ -24,6 +24,7 @@ import logging
 import os
 import sqlite3
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -92,15 +93,16 @@ class ConversationStore:
             else Path(__file__).resolve().parent / "conversations.sqlite3"
         )
         self.recent_rounds = recent_rounds
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(
             str(self.db_path), check_same_thread=False
         )
         self._conn.row_factory = sqlite3.Row
-        with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute(
+        with self._tx() as conn:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sessions (
                     conversation_key TEXT PRIMARY KEY,
@@ -116,7 +118,7 @@ class ConversationStore:
                 )
                 """
             )
-            self._conn.execute(
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS messages (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,7 +131,36 @@ class ConversationStore:
                 )
                 """
             )
-            self._conn.commit()
+
+    @contextmanager
+    def _tx(self):
+        """持锁执行事务：正常退出提交，任何异常自动回滚（P0-5）。"""
+        with self._lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except BaseException:
+                try:
+                    if self._conn is not None and self._conn.in_transaction:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    def close(self):
+        """幂等关闭数据库连接，释放 Windows WAL 文件句柄（P0-5）。"""
+        with self._lock:
+            conn = getattr(self, "_conn", None)
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                finally:
+                    self._conn = None
 
     # ---------- 会话 ----------
 
@@ -137,8 +168,8 @@ class ConversationStore:
         """保证 sessions 里有这条会话（没有就建，元数据只补空缺）。"""
         meta = meta or {}
         now = _now_iso()
-        with self._lock:
-            self._conn.execute(
+        with self._tx() as conn:
+            conn.execute(
                 """
                 INSERT INTO sessions (conversation_key, channel, chat_type,
                                       chat_id, sender_id, created_at,
@@ -164,7 +195,6 @@ class ConversationStore:
                     now,
                 ),
             )
-            self._conn.commit()
 
     def get_session(self, key):
         """取一条会话记录（dict），没有时返回 None。"""
@@ -182,48 +212,47 @@ class ConversationStore:
         """
         if not old_key or not new_key or old_key == new_key:
             return False
-        with self._lock:
-            old = self._conn.execute(
+        with self._tx() as conn:
+            old = conn.execute(
                 "SELECT 1 FROM sessions WHERE conversation_key = ?", (old_key,)
             ).fetchone()
             if old is None:
                 return False
-            new = self._conn.execute(
+            new = conn.execute(
                 "SELECT 1 FROM sessions WHERE conversation_key = ?", (new_key,)
             ).fetchone()
             if new is None:
-                self._conn.execute(
+                conn.execute(
                     "UPDATE sessions SET conversation_key = ? "
                     "WHERE conversation_key = ?",
                     (new_key, old_key),
                 )
-                self._conn.execute(
+                conn.execute(
                     "UPDATE messages SET conversation_key = ? "
                     "WHERE conversation_key = ?",
                     (new_key, old_key),
                 )
             else:
-                row = self._conn.execute(
+                row = conn.execute(
                     "SELECT COALESCE(MAX(seq), 0) AS m FROM messages "
                     "WHERE conversation_key = ?",
                     (new_key,),
                 ).fetchone()
                 offset = row["m"]
-                self._conn.execute(
+                conn.execute(
                     "UPDATE messages SET conversation_key = ?, seq = seq + ? "
                     "WHERE conversation_key = ?",
                     (new_key, offset, old_key),
                 )
-                self._conn.execute(
+                conn.execute(
                     "UPDATE sessions SET msg_count = (SELECT COUNT(*) FROM "
                     "messages WHERE conversation_key = ?) "
                     "WHERE conversation_key = ?",
                     (new_key, new_key),
                 )
-                self._conn.execute(
+                conn.execute(
                     "DELETE FROM sessions WHERE conversation_key = ?", (old_key,)
                 )
-            self._conn.commit()
         return True
 
     # ---------- 消息 ----------
@@ -240,8 +269,8 @@ class ConversationStore:
         self.ensure_session(key, meta=meta)
         now = _now_iso()
         seqs = []
-        with self._lock:
-            row = self._conn.execute(
+        with self._tx() as conn:
+            row = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) AS m FROM messages "
                 "WHERE conversation_key = ?",
                 (key,),
@@ -249,7 +278,7 @@ class ConversationStore:
             seq = row["m"]
             for msg in messages:
                 seq += 1
-                self._conn.execute(
+                conn.execute(
                     "INSERT INTO messages (conversation_key, seq, role, "
                     "content_json, ts) VALUES (?, ?, ?, ?, ?)",
                     (
@@ -261,12 +290,11 @@ class ConversationStore:
                     ),
                 )
                 seqs.append(seq)
-            self._conn.execute(
+            conn.execute(
                 "UPDATE sessions SET last_active = ?, "
                 "msg_count = msg_count + ? WHERE conversation_key = ?",
                 (now, len(messages), key),
             )
-            self._conn.commit()
         return seqs
 
     def history_with_seqs(self, key, after_seq=0):
@@ -329,8 +357,8 @@ class ConversationStore:
         if not (summary or "").strip():
             return False
         self.ensure_session(key)
-        with self._lock:
-            row = self._conn.execute(
+        with self._tx() as conn:
+            row = conn.execute(
                 "SELECT summary_upto_seq FROM sessions "
                 "WHERE conversation_key = ?",
                 (key,),
@@ -338,10 +366,9 @@ class ConversationStore:
             current = row["summary_upto_seq"] if row is not None else 0
             if upto_seq < current:
                 return False
-            self._conn.execute(
+            conn.execute(
                 "UPDATE sessions SET summary = ?, summary_upto_seq = ? "
                 "WHERE conversation_key = ?",
                 (summary.strip(), upto_seq, key),
             )
-            self._conn.commit()
         return True

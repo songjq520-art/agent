@@ -352,3 +352,56 @@ def test_chatstate_ask_via_inbound_uses_peer_key(tmp_path, monkeypatch):
     assert [m["content"] for m in store_check.history("qq:dm:openid-1")] == [
         "在吗", "假回答",
     ]
+
+
+# ---------- P0-5：ConversationStore 事务回滚 / close / busy_timeout ----------
+
+
+def test_conversation_store_append_messages_rolls_back_on_error(tmp_path):
+    db = tmp_path / "conv_rollback.sqlite3"
+    store = ConversationStore(db_path=db)
+    try:
+        key = "qq:dm:rb"
+        with pytest.raises(TypeError):
+            store.append_messages(
+                key,
+                [
+                    {"role": "user", "content": "第1条会先插进去"},
+                    {"role": "assistant", "content": object()},  # 不可 JSON 序列化
+                ],
+            )
+        assert store._conn.in_transaction is False
+        assert store.history(key) == []
+        session = store.get_session(key)
+        assert session["msg_count"] == 0
+
+        # 紧接着写正常消息：不能把上面失败的第 1 条顺带提交出来
+        store.append_messages(
+            key,
+            [
+                {"role": "user", "content": "正常问题"},
+                {"role": "assistant", "content": "正常回答"},
+            ],
+        )
+        assert [m["content"] for m in store.history(key)] == ["正常问题", "正常回答"]
+        assert store.get_session(key)["msg_count"] == 2
+    finally:
+        store.close()
+
+
+def test_conversation_store_close_idempotent_and_busy_timeout(tmp_path):
+    db = tmp_path / "conv_close.sqlite3"
+    store = ConversationStore(db_path=db)
+    with store._lock:
+        timeout_val = store._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert timeout_val >= 5000
+    store.append_messages("qq:dm:c1", [{"role": "user", "content": "hi"}])
+    store.close()
+    store.close()  # 幂等
+    # Windows 上关闭后可直接删除 db / wal / shm 文件
+    for suffix in ("", "-wal", "-shm"):
+        p = tmp_path / f"conv_close.sqlite3{suffix}"
+        if p.exists():
+            p.unlink()
+    assert not db.exists()
+

@@ -35,6 +35,7 @@ import re
 import sqlite3
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -697,24 +698,26 @@ class SQLiteStore:
         self._lock = threading.RLock()
         self._ledger_lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
-        self._init_schema()
-        # 写序号播种（2026-11-22，S1 根因）：_WRITE_SEQ 是进程内自增、重启
-        # 归零；不播种时新说法拿到的序号比旧行还小，同级裁决会误判成
-        # “迟到的旧写入”而 keep_old。启动时抬到库里最大的 write_seq。
-        try:
-            max_seq = 0
-            for (seq,) in self._conn.execute(
-                "SELECT write_seq FROM memories"
-            ).fetchall():
-                if isinstance(seq, int) and not isinstance(seq, bool) and seq > max_seq:
-                    max_seq = seq
-            if max_seq:
-                _seed_write_seq(max_seq)
-        except Exception:
-            logger.warning("写序号播种失败：本次不播种。", exc_info=True)
+        with self._lock:
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._init_schema()
+            # 写序号播种（2026-11-22，S1 根因）：_WRITE_SEQ 是进程内自增、重启
+            # 归零；不播种时新说法拿到的序号比旧行还小，同级裁决会误判成
+            # “迟到的旧写入”而 keep_old。启动时抬到库里最大的 write_seq。
+            try:
+                max_seq = 0
+                for (seq,) in self._conn.execute(
+                    "SELECT write_seq FROM memories"
+                ).fetchall():
+                    if isinstance(seq, int) and not isinstance(seq, bool) and seq > max_seq:
+                        max_seq = seq
+                if max_seq:
+                    _seed_write_seq(max_seq)
+            except Exception:
+                logger.warning("写序号播种失败：本次不播种。", exc_info=True)
         self._embedder = None
         self._embedder_failed = False
         # embedder 加载锁：懒加载与启动预热（start_embedder_warmup）
@@ -729,46 +732,108 @@ class SQLiteStore:
         # “已纠正过”护栏靠它认本轮（不再靠 5 分钟墙钟）。
         self._active_turn_id = None
 
+    # ---------- 连接事务原语与生命周期（P0-5） ----------
+
+    @contextmanager
+    def _db_read(self):
+        """持锁只读访问共享 SQLite 连接。"""
+        with self._lock:
+            yield self._conn
+
+    @contextmanager
+    def _db_tx(self):
+        """持锁执行 SQLite 事务：正常退出提交，任何异常自动回滚。"""
+        with self._lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except BaseException:
+                try:
+                    if self._conn is not None and self._conn.in_transaction:
+                        self._conn.rollback()
+                except Exception:
+                    pass
+                raise
+
+    def live_memory_ids(self):
+        """持锁返回当前存活记忆 ID 集合（供自检与 healthcheck 复检使用）。"""
+        with self._db_read() as conn:
+            return {
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM memories WHERE voided=0"
+                    " AND deleted=0 AND superseded=0"
+                ).fetchall()
+            }
+
+    def restore_from_backup(self, backup_path):
+        """持锁从备份库恢复当前活跃连接，恢复前先清理未决事务。"""
+        with self._lock:
+            if self._conn is None:
+                raise RuntimeError("SQLiteStore connection is closed")
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            src = sqlite3.connect(str(backup_path))
+            try:
+                src.backup(self._conn)
+            finally:
+                src.close()
+            return True
+
+    def close(self):
+        """幂等关闭共享 SQLite 连接，释放 Windows WAL 文件句柄。"""
+        with self._lock:
+            conn = getattr(self, "_conn", None)
+            if conn is not None:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except Exception:
+                    pass
+                try:
+                    conn.close()
+                finally:
+                    self._conn = None
+
     # ---------- 建库 ----------
 
     def _init_schema(self):
-        self._conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS memories (
-                id TEXT PRIMARY KEY,
-                text TEXT NOT NULL,
-                metadata_json TEXT NOT NULL DEFAULT '{}',
-                created_at TEXT NOT NULL,
-                write_seq INTEGER,
-                slot TEXT,
-                source TEXT,
-                user_confirmed INTEGER NOT NULL DEFAULT 0,
-                decay_kind TEXT,
-                importance TEXT,
-                event_date TEXT,
-                embedding BLOB,
-                voided INTEGER NOT NULL DEFAULT 0,
-                deleted INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE INDEX IF NOT EXISTS idx_memories_created
-                ON memories(created_at);
-            CREATE INDEX IF NOT EXISTS idx_memories_event_date
-                ON memories(event_date);
-            CREATE TABLE IF NOT EXISTS vector_cache (
-                sha256 TEXT PRIMARY KEY,
-                embedding BLOB NOT NULL,
-                model TEXT NOT NULL,
-                dim INTEGER NOT NULL
-            );
-            """
-        )
-        self._conn.commit()
-        # superseded 列（2026-11-22 correct_memory 接线）：被取代的记忆
-        # 在索引里标 superseded=1，不再进活记忆；旧库没有这列时补上。
-        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(memories)").fetchall()}
-        if "superseded" not in cols:
-            self._conn.execute("ALTER TABLE memories ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0")
-            self._conn.commit()
+        with self._db_tx() as conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS memories (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL DEFAULT '{}',
+                    created_at TEXT NOT NULL,
+                    write_seq INTEGER,
+                    slot TEXT,
+                    source TEXT,
+                    user_confirmed INTEGER NOT NULL DEFAULT 0,
+                    decay_kind TEXT,
+                    importance TEXT,
+                    event_date TEXT,
+                    embedding BLOB,
+                    voided INTEGER NOT NULL DEFAULT 0,
+                    deleted INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX IF NOT EXISTS idx_memories_created
+                    ON memories(created_at);
+                CREATE INDEX IF NOT EXISTS idx_memories_event_date
+                    ON memories(event_date);
+                CREATE TABLE IF NOT EXISTS vector_cache (
+                    sha256 TEXT PRIMARY KEY,
+                    embedding BLOB NOT NULL,
+                    model TEXT NOT NULL,
+                    dim INTEGER NOT NULL
+                );
+                """
+            )
+            # superseded 列（2026-11-22 correct_memory 接线）：被取代的记忆
+            # 在索引里标 superseded=1，不再进活记忆；旧库没有这列时补上。
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(memories)").fetchall()}
+            if "superseded" not in cols:
+                conn.execute("ALTER TABLE memories ADD COLUMN superseded INTEGER NOT NULL DEFAULT 0")
 
     def available(self):
         return True
@@ -1238,7 +1303,7 @@ class SQLiteStore:
         报警——来历不明删了就是丢记忆，等 BOOS 裁（账本本身缺
         行由 verify_ledger 的序号缺口另行报警）。
         返回报告 dict；内部异常向上抛，调用方（启动恢复）拦。"""
-        with self._lock:
+        with self._db_tx() as conn:
             report = {
                 "rows_checked": 0,
                 "superseded_fixed": 0,
@@ -1265,7 +1330,7 @@ class SQLiteStore:
                 promote_meta, decay_marks, slot_map, revived_keys = (
                     {}, {}, {}, set()
                 )
-            rows = self._conn.execute(
+            rows = conn.execute(
                 "SELECT id, metadata_json, superseded, deleted, voided,"
                 " user_confirmed"
                 " FROM memories"
@@ -1388,7 +1453,6 @@ class SQLiteStore:
                             rid,
                         ),
                     )
-            self._conn.commit()
             return report
 
     def rebuild_pending_questions(self):
@@ -2163,27 +2227,27 @@ class SQLiteStore:
         blob = None
         if vector is not None:
             blob = np.asarray(vector, dtype="float32").tobytes()
-        self._conn.execute(
-            "INSERT OR REPLACE INTO memories"
-            "(id, text, metadata_json, created_at, write_seq, slot, source,"
-            " user_confirmed, decay_kind, importance, event_date, embedding)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                key,
-                text,
-                json.dumps(metadata, ensure_ascii=False),
-                metadata.get("created_at") or _now_iso(),
-                metadata.get("write_seq"),
-                metadata.get("slot"),
-                metadata.get("source"),
-                1 if metadata.get("user_confirmed") else 0,
-                metadata.get("decay_kind"),
-                metadata.get("importance"),
-                metadata.get("event_date"),
-                blob,
-            ),
-        )
-        self._conn.commit()
+        with self._db_tx() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO memories"
+                "(id, text, metadata_json, created_at, write_seq, slot, source,"
+                " user_confirmed, decay_kind, importance, event_date, embedding)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    key,
+                    text,
+                    json.dumps(metadata, ensure_ascii=False),
+                    metadata.get("created_at") or _now_iso(),
+                    metadata.get("write_seq"),
+                    metadata.get("slot"),
+                    metadata.get("source"),
+                    1 if metadata.get("user_confirmed") else 0,
+                    metadata.get("decay_kind"),
+                    metadata.get("importance"),
+                    metadata.get("event_date"),
+                    blob,
+                ),
+            )
 
     def add_memory_text(self, text, layers=None, source="user", turn_id=None,
                         event_date=None, **kwargs):
@@ -2639,9 +2703,10 @@ class SQLiteStore:
         meta = dict(metadata or {})
         if text is None:
             try:
-                row = self._conn.execute(
-                    "SELECT text FROM memories WHERE id=?", (memory_id,)
-                ).fetchone()
+                with self._db_read() as conn:
+                    row = conn.execute(
+                        "SELECT text FROM memories WHERE id=?", (memory_id,)
+                    ).fetchone()
                 text = (row or [""])[0] or ""
             except Exception:
                 text = ""
@@ -2838,9 +2903,10 @@ class SQLiteStore:
         try:
             import numpy as np
 
-            row = self._conn.execute(
-                "SELECT embedding FROM memories WHERE id=?", (memory_id,)
-            ).fetchone()
+            with self._db_read() as conn:
+                row = conn.execute(
+                    "SELECT embedding FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
             if row is not None and row[0] is not None:
                 my_vec = _blob_to_vector(row[0])
         except Exception:
@@ -2848,11 +2914,13 @@ class SQLiteStore:
         my_bigrams = self._content_bigrams(text)
         out = []
         candidates = []
-        for row in self._conn.execute(
-            "SELECT id, text, metadata_json, embedding FROM memories"
-            " WHERE voided=0 AND deleted=0 AND superseded=0 AND id != ?",
-            (memory_id,),
-        ).fetchall():
+        with self._db_read() as conn:
+            cluster_rows = conn.execute(
+                "SELECT id, text, metadata_json, embedding FROM memories"
+                " WHERE voided=0 AND deleted=0 AND superseded=0 AND id != ?",
+                (memory_id,),
+            ).fetchall()
+        for row in cluster_rows:
             other_id, other_text = row[0], row[1] or ""
             if not other_text.strip():
                 continue
@@ -3022,10 +3090,11 @@ class SQLiteStore:
                 theirs = {}
                 other_meta[self._SAME_FACT_META_KEY] = theirs
             theirs[memory_id] = record
-            self._conn.execute(
-                "UPDATE memories SET metadata_json=? WHERE id=?",
-                (json.dumps(other_meta, ensure_ascii=False), other_id),
-            )
+            with self._lock:
+                self._conn.execute(
+                    "UPDATE memories SET metadata_json=? WHERE id=?",
+                    (json.dumps(other_meta, ensure_ascii=False), other_id),
+                )
         except Exception:
             logger.warning("判官归并结论写对方行失败。", exc_info=True)
 
@@ -3068,11 +3137,12 @@ class SQLiteStore:
             )
             if not old_dates and not old_sessions:
                 return False
-            row = self._conn.execute(
-                "SELECT text, metadata_json FROM memories WHERE id=?"
-                " AND voided=0 AND deleted=0 AND superseded=0",
-                (new_id,),
-            ).fetchone()
+            with self._db_read() as conn:
+                row = conn.execute(
+                    "SELECT text, metadata_json FROM memories WHERE id=?"
+                    " AND voided=0 AND deleted=0 AND superseded=0",
+                    (new_id,),
+                ).fetchone()
             if row is None:
                 return False
             try:
@@ -3381,7 +3451,7 @@ class SQLiteStore:
                 # 的库文件删不掉、搬不走）。
                 if worker is not None:
                     try:
-                        worker._conn.close()
+                        worker.close()
                     except Exception:
                         pass
 
@@ -3475,11 +3545,12 @@ class SQLiteStore:
                     old_id, old_text, new_key, new_text, turn_id=turn_id,
                 )
                 continue
-            row = self._conn.execute(
-                "SELECT superseded, deleted, voided FROM memories"
-                " WHERE id=?",
-                (old_id,),
-            ).fetchone()
+            with self._db_read() as conn:
+                row = conn.execute(
+                    "SELECT superseded, deleted, voided FROM memories"
+                    " WHERE id=?",
+                    (old_id,),
+                ).fetchone()
             if row is None or row[0] or row[1] or row[2]:
                 continue  # 已不是活行（被主路顺带处理了），不重复顶
             verdict = _provenance._resolve_conflict(old_meta, probe)
@@ -4854,9 +4925,10 @@ class SQLiteStore:
         if not _judge_target_is_staple_plausible(fact, target["text"]):
             logger.warning("语义判断目标不是主食，不取代：%s", target["text"])
             return None
-        row = self._conn.execute(
-            "SELECT metadata_json FROM memories WHERE id=?", (target["id"],)
-        ).fetchone()
+        with self._db_read() as conn:
+            row = conn.execute(
+                "SELECT metadata_json FROM memories WHERE id=?", (target["id"],)
+            ).fetchone()
         old_meta = json.loads((row or [None])[0] or "{}")
         # R-1：判官路只从 save_turn 的槽位型纠正（old==new）进来，
         # 挑中一条落盘后，同槽其余真冲突旧值同样走连带清扫。
@@ -5326,10 +5398,11 @@ class SQLiteStore:
                         break
             if _new_row_id:
                 try:
-                    _row = self._conn.execute(
-                        "SELECT text FROM memories WHERE id=?",
-                        (_new_row_id,),
-                    ).fetchone()
+                    with self._db_read() as conn:
+                        _row = conn.execute(
+                            "SELECT text FROM memories WHERE id=?",
+                            (_new_row_id,),
+                        ).fetchone()
                     _new_row_text = (_row or [""])[0] or ""
                 except Exception:
                     _new_row_text = ""
@@ -5446,10 +5519,11 @@ class SQLiteStore:
         def _is_live(mid):
             if not mid:
                 return None
-            row = self._conn.execute(
-                "SELECT superseded, deleted, voided FROM memories"
-                " WHERE id=?", (mid,),
-            ).fetchone()
+            with self._db_read() as conn:
+                row = conn.execute(
+                    "SELECT superseded, deleted, voided FROM memories"
+                    " WHERE id=?", (mid,),
+                ).fetchone()
             if row is None:
                 return None
             return not (row[0] or row[1] or row[2])
@@ -5458,10 +5532,12 @@ class SQLiteStore:
             norm = _normalize_memory_text(text or "")
             if not norm:
                 return None
-            for mid, t, sup, dele, voi in self._conn.execute(
-                "SELECT id, text, superseded, deleted, voided"
-                " FROM memories"
-            ).fetchall():
+            with self._db_read() as conn:
+                rows = conn.execute(
+                    "SELECT id, text, superseded, deleted, voided"
+                    " FROM memories"
+                ).fetchall()
+            for mid, t, sup, dele, voi in rows:
                 if sup or dele or voi:
                     continue
                 if _normalize_memory_text(t or "") == norm:
@@ -5473,10 +5549,12 @@ class SQLiteStore:
             norm = _normalize_memory_text(text or "")
             if not norm:
                 return None
-            for mid, t, sup, dele, voi in self._conn.execute(
-                "SELECT id, text, superseded, deleted, voided"
-                " FROM memories"
-            ).fetchall():
+            with self._db_read() as conn:
+                rows = conn.execute(
+                    "SELECT id, text, superseded, deleted, voided"
+                    " FROM memories"
+                ).fetchall()
+            for mid, t, sup, dele, voi in rows:
                 if _normalize_memory_text(t or "") == norm:
                     return mid, not (sup or dele or voi)
             return None
@@ -5659,25 +5737,28 @@ class SQLiteStore:
         seen = set(exclude_ids or [])
         rescued = []
         try:
-            for mid in list(getattr(self, "_last_context_ids", []) or []):
-                if mid and mid not in seen:
-                    row = self._conn.execute(
-                        "SELECT id FROM memories WHERE id=? AND voided=0"
-                        " AND deleted=0 AND superseded=0",
-                        (mid,),
-                    ).fetchone()
-                    if row is not None:
-                        seen.add(mid)
-                        rescued.append(mid)
+            with self._db_read() as conn:
+                for mid in list(getattr(self, "_last_context_ids", []) or []):
+                    if mid and mid not in seen:
+                        row = conn.execute(
+                            "SELECT id FROM memories WHERE id=? AND voided=0"
+                            " AND deleted=0 AND superseded=0",
+                            (mid,),
+                        ).fetchone()
+                        if row is not None:
+                            seen.add(mid)
+                            rescued.append(mid)
         except Exception:
             pass
         try:
             slots = extract_core_slots(new_fact or old_fact)
             if slots:
-                for row in self._conn.execute(
-                    "SELECT id, text FROM memories"
-                    " WHERE voided=0 AND deleted=0 AND superseded=0"
-                ).fetchall():
+                with self._db_read() as conn:
+                    live_rows = conn.execute(
+                        "SELECT id, text FROM memories"
+                        " WHERE voided=0 AND deleted=0 AND superseded=0"
+                    ).fetchall()
+                for row in live_rows:
                     if row[0] in seen:
                         continue
                     if extract_core_slots(row[1] or "") & slots:
@@ -5725,10 +5806,11 @@ class SQLiteStore:
         norm_old = _normalize_memory_text(old_fact or "")
         hits = []
         try:
-            rows = self._conn.execute(
-                "SELECT id, text, metadata_json FROM memories"
-                " WHERE voided=0 AND deleted=0 AND superseded=0"
-            ).fetchall()
+            with self._db_read() as conn:
+                rows = conn.execute(
+                    "SELECT id, text, metadata_json FROM memories"
+                    " WHERE voided=0 AND deleted=0 AND superseded=0"
+                ).fetchall()
         except Exception:
             return None
         for mid, text, meta_json in rows:
@@ -5780,9 +5862,10 @@ class SQLiteStore:
     def _candidate_text(self, memory_id):
         """按 ID 查一条记忆的原文；查不到返回 None（调用方兜底，不抛异常）。"""
         try:
-            row = self._conn.execute(
-                "SELECT text FROM memories WHERE id=?", (memory_id,)
-            ).fetchone()
+            with self._db_read() as conn:
+                row = conn.execute(
+                    "SELECT text FROM memories WHERE id=?", (memory_id,)
+                ).fetchone()
         except Exception:
             return None
         return (row or [None])[0] if row else None
@@ -5816,9 +5899,10 @@ class SQLiteStore:
         优先用库里存着的向量，没有再现算；算不出来返回 None（调用方
         按“算不出来”处理，不当 0 分用——0 分会把候选错误地筛掉）。
         """
-        row = self._conn.execute(
-            "SELECT text, embedding FROM memories WHERE id=?", (memory_id,)
-        ).fetchone()
+        with self._db_read() as conn:
+            row = conn.execute(
+                "SELECT text, embedding FROM memories WHERE id=?", (memory_id,)
+            ).fetchone()
         if row is None:
             return None
         try:
@@ -6133,11 +6217,12 @@ class SQLiteStore:
         if not norm_old:
             return
         try:
-            rows = self._conn.execute(
-                "SELECT id, text, metadata_json FROM memories"
-                " WHERE voided=0 AND deleted=0 AND superseded=0 AND id != ?",
-                (new_key,),
-            ).fetchall()
+            with self._db_read() as conn:
+                rows = conn.execute(
+                    "SELECT id, text, metadata_json FROM memories"
+                    " WHERE voided=0 AND deleted=0 AND superseded=0 AND id != ?",
+                    (new_key,),
+                ).fetchall()
         except Exception:
             return
         for row in rows:
@@ -6214,10 +6299,12 @@ class SQLiteStore:
         """
         norm_new = _normalize_memory_text(new_fact)
         live_id = None
-        for row in self._conn.execute(
-            "SELECT id, text FROM memories WHERE voided=0 AND deleted=0"
-            " AND superseded=0"
-        ).fetchall():
+        with self._db_read() as conn:
+            live_rows = conn.execute(
+                "SELECT id, text FROM memories WHERE voided=0 AND deleted=0"
+                " AND superseded=0"
+            ).fetchall()
+        for row in live_rows:
             if _normalize_memory_text(row[1] or "") == norm_new:
                 live_id = row[0]
                 break
@@ -6226,10 +6313,7 @@ class SQLiteStore:
         # (b) 工具调用：旧说法还活着 → 真纠正，别拦。
         if _normalize_memory_text(old_fact) != norm_new:
             norm_old = _normalize_memory_text(old_fact)
-            for row in self._conn.execute(
-                "SELECT id, text FROM memories WHERE voided=0 AND deleted=0"
-                " AND superseded=0"
-            ).fetchall():
+            for row in live_rows:
                 if _normalize_memory_text(row[1] or "") == norm_old:
                     return None
         # 账本里找这行顶掉的旧说法（最近的一条 supersede 事件）。
@@ -6685,8 +6769,8 @@ class SQLiteStore:
         所有条目整轮作废（同一轮多句话拆条写入时不会只作废一半）；
         否则退化为作废最新写入的那 1 条（按 write_seq DESC, rowid DESC）。
         """
-        with self._lock:
-            candidates = self._conn.execute(
+        with self._db_tx() as conn:
+            candidates = conn.execute(
                 "SELECT id, text, metadata_json FROM memories"
                 " WHERE voided=0 AND deleted=0 AND superseded=0"
                 " ORDER BY write_seq DESC, rowid DESC"
@@ -6715,12 +6799,11 @@ class SQLiteStore:
                 except Exception:
                     logger.warning("撤回记账失败。", exc_info=True)
                     continue
-                self._conn.execute(
+                conn.execute(
                     "UPDATE memories SET voided=1 WHERE id=?", (row[0],)
                 )
                 voided_count += 1
             if voided_count:
-                self._conn.commit()
                 self._last_stored_turn_id = None
             return voided_count
 
@@ -7225,11 +7308,12 @@ class SQLiteStore:
                 old_id = q.get("old_id")
                 if not new_id or new_id in present:
                     continue
-                row = self._conn.execute(
-                    "SELECT text, metadata_json FROM memories WHERE id=?"
-                    " AND voided=0 AND deleted=0 AND superseded=0",
-                    (new_id,),
-                ).fetchone()
+                with self._db_read() as conn:
+                    row = conn.execute(
+                        "SELECT text, metadata_json FROM memories WHERE id=?"
+                        " AND voided=0 AND deleted=0 AND superseded=0",
+                        (new_id,),
+                    ).fetchone()
                 if row is None:
                     continue
                 new_text = row[0] or ""
@@ -7376,10 +7460,12 @@ class SQLiteStore:
         if not topics:
             return
         live_by_topic = {}
-        for row in self._conn.execute(
-            "SELECT id, text, metadata_json FROM memories"
-            " WHERE voided=0 AND deleted=0 AND superseded=0"
-        ).fetchall():
+        with self._db_read() as conn:
+            topic_rows = conn.execute(
+                "SELECT id, text, metadata_json FROM memories"
+                " WHERE voided=0 AND deleted=0 AND superseded=0"
+            ).fetchall()
+        for row in topic_rows:
             topic = _correction_topic_slot(row[1] or "")
             if not topic or topic not in topics:
                 continue
@@ -7556,8 +7642,8 @@ class SQLiteStore:
         now = now or _now_epoch()
         dormant = 0
         delete_due = 0
-        with self._lock:
-            for row in self._conn.execute(
+        with self._db_tx() as conn:
+            for row in conn.execute(
                 "SELECT id, text, metadata_json FROM memories"
                 " WHERE voided=0 AND deleted=0 AND superseded=0"
             ).fetchall():
@@ -7587,7 +7673,7 @@ class SQLiteStore:
                         logger.warning("待删记账失败：本条先不标待删。", exc_info=True)
                         continue
                     meta["decay_state"] = state
-                    self._conn.execute(
+                    conn.execute(
                         "UPDATE memories SET metadata_json=? WHERE id=?",
                         (json.dumps(meta, ensure_ascii=False), row[0]),
                     )
@@ -7607,7 +7693,7 @@ class SQLiteStore:
                         logger.warning("沉底记账失败：本条先不沉底。", exc_info=True)
                         continue
                     meta["decay_state"] = state
-                    self._conn.execute(
+                    conn.execute(
                         "UPDATE memories SET metadata_json=? WHERE id=?",
                         (json.dumps(meta, ensure_ascii=False), row[0]),
                     )
@@ -7632,11 +7718,10 @@ class SQLiteStore:
                         logger.warning("复活记账失败：本条先不改状态。", exc_info=True)
                         continue
                     meta["decay_state"] = state
-                    self._conn.execute(
+                    conn.execute(
                         "UPDATE memories SET metadata_json=? WHERE id=?",
                         (json.dumps(meta, ensure_ascii=False), row[0]),
                     )
-            self._conn.commit()
         return {"dormant": dormant, "delete_due": delete_due}
 
     def organizing_router(self):
@@ -7694,13 +7779,7 @@ class SQLiteStore:
             两边对不上就是索引丢了/坏了。其余方法照用基类的。"""
 
             def index_counts(self):
-                live_ids = {
-                    row[0]
-                    for row in self._store._conn.execute(
-                        "SELECT id FROM memories WHERE voided=0"
-                        " AND deleted=0 AND superseded=0"
-                    ).fetchall()
-                }
+                live_ids = self._store.live_memory_ids()
                 key_states = (
                     (self._store.ledger_state() or {}).get("key_states")
                     or {}
@@ -8982,10 +9061,11 @@ class SQLiteStore:
             if states.get(key)
             not in _core_cap._LEDGER_DEAD_STATES
         ]
-        proj_rows = self._conn.execute(
-            "SELECT id, metadata_json FROM memories"
-            " WHERE voided=0 AND deleted=0 AND superseded=0"
-        ).fetchall()
+        with self._db_read() as conn:
+            proj_rows = conn.execute(
+                "SELECT id, metadata_json FROM memories"
+                " WHERE voided=0 AND deleted=0 AND superseded=0"
+            ).fetchall()
         proj_pairs = []
         for rid, mjson in proj_rows:
             try:
@@ -9029,11 +9109,12 @@ class SQLiteStore:
                 )
         except Exception:
             checks["members_match_ledger"] = False
-        row = self._conn.execute(
-            "SELECT text, metadata_json, user_confirmed, superseded,"
-            " deleted, voided FROM memories WHERE id=?",
-            (memory_id,),
-        ).fetchone()
+        with self._db_read() as conn:
+            row = conn.execute(
+                "SELECT text, metadata_json, user_confirmed, superseded,"
+                " deleted, voided FROM memories WHERE id=?",
+                (memory_id,),
+            ).fetchone()
         if row is None:
             checks["row_present"] = False
             return {"ok": False, "checks": checks}
@@ -10049,12 +10130,13 @@ class SQLiteStore:
         信，ledger_matches 与 members_match_ledger 直接判
         False 并标 ledger_doubtful，不许让核对被坏行洗过。"""
         checks = {}
-        row = self._conn.execute(
-            "SELECT text, metadata_json, user_confirmed,"
-            " superseded, deleted, voided FROM memories"
-            " WHERE id=?",
-            (memory_id,),
-        ).fetchone()
+        with self._db_read() as conn:
+            row = conn.execute(
+                "SELECT text, metadata_json, user_confirmed,"
+                " superseded, deleted, voided FROM memories"
+                " WHERE id=?",
+                (memory_id,),
+            ).fetchone()
         if row is None:
             return {"ok": False, "checks": {"row_present": False}}
         checks["row_present"] = True
@@ -11381,11 +11463,13 @@ class SQLiteStore:
             wanted = {str(m) for m in memory_ids}
         frozen = {}
         live_metas = []
-        for mid, text, mjson, voided, deleted, superseded, uc in self._conn.execute(
-            "SELECT id, text, metadata_json, voided, deleted, superseded,"
-            " user_confirmed"
-            " FROM memories"
-        ).fetchall():
+        with self._db_read() as conn:
+            all_rows = conn.execute(
+                "SELECT id, text, metadata_json, voided, deleted, superseded,"
+                " user_confirmed"
+                " FROM memories"
+            ).fetchall()
+        for mid, text, mjson, voided, deleted, superseded, uc in all_rows:
             try:
                 meta = json.loads(mjson or "{}")
             except Exception:
@@ -11552,11 +11636,12 @@ class SQLiteStore:
         返回 [{"id", "text", "meta"}]，按 write_seq 从新到旧。
         """
         rows = []
-        cur = self._conn.execute(
-            "SELECT id, text, metadata_json FROM memories"
-            " WHERE superseded=0 AND deleted=0 AND voided=0"
-        )
-        for rid, text, meta_json in cur.fetchall():
+        with self._db_read() as conn:
+            raw_rows = conn.execute(
+                "SELECT id, text, metadata_json FROM memories"
+                " WHERE superseded=0 AND deleted=0 AND voided=0"
+            ).fetchall()
+        for rid, text, meta_json in raw_rows:
             try:
                 meta = json.loads(meta_json or "{}")
             except Exception:
@@ -11792,11 +11877,12 @@ class SQLiteStore:
         返回 [{"id", "text", "meta"}]，按 write_seq 从新到旧。
         """
         rows = []
-        cur = self._conn.execute(
-            "SELECT id, text, metadata_json FROM memories"
-            " WHERE superseded=0 AND deleted=0 AND voided=0"
-        )
-        for rid, text, meta_json in cur.fetchall():
+        with self._db_read() as conn:
+            raw_rows = conn.execute(
+                "SELECT id, text, metadata_json FROM memories"
+                " WHERE superseded=0 AND deleted=0 AND voided=0"
+            ).fetchall()
+        for rid, text, meta_json in raw_rows:
             try:
                 meta = json.loads(meta_json or "{}")
             except Exception:

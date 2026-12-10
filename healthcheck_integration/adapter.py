@@ -784,10 +784,7 @@ class ShierHealthcheckAdapter:
         """独立复检：修完必须再对一次账才算数。"""
         if kind == "rebuild_projection":
             store = self.store()
-            live_ids = {
-                row[0] for row in store._conn.execute(
-                    "SELECT id FROM memories WHERE voided=0 "
-                    "AND deleted=0 AND superseded=0").fetchall()}
+            live_ids = store.live_memory_ids()
             from memory import ledger as _ledger
 
             key_states = (store.ledger_state() or {}).get("key_states") or {}
@@ -831,12 +828,7 @@ class ShierHealthcheckAdapter:
         kind = snapshot.get("kind")
         if kind == "rebuild_projection":
             store = self.store()
-            src = sqlite3.connect(snapshot["db_backup"])
-            try:
-                src.backup(store._conn)
-            finally:
-                src.close()
-            return True
+            return bool(store.restore_from_backup(snapshot["db_backup"]))
         if kind == "expire_lock":
             locks_dir = self._locks_dir()
             locks_dir.mkdir(parents=True, exist_ok=True)

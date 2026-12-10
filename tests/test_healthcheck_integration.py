@@ -593,3 +593,50 @@ def test_healthcheck_unconnected_still_reports(tmp_path):
     _path, report = Healthcheck(config).report()
     assert len(report["findings"]) == 8
     assert report["findings"][0]["status"] == "异常"
+
+
+# ---------- P0-5：healthcheck rollback_safe 带锁热回滚 ----------
+
+
+def test_rollback_safe_rebuild_projection_concurrent_with_search(tmp_path):
+    """P0-5：rollback_safe('rebuild_projection') 走 store.restore_from_backup 持锁回滚，
+    与后台 search() 并发执行无连接冲突且状态正确还原。"""
+    import threading
+    from conftest import make_sqlite_store
+
+    store = make_sqlite_store(tmp_path)
+    try:
+        store.add_memory_text("我住成都", source="user")
+        adapter = ShierHealthcheckAdapter(
+            tmp_path, memory_dir=Path(store.memory_dir), store=store
+        )
+        snapshot = adapter.begin_safe("rebuild_projection", "SAFE-RB-1")
+        assert snapshot is not None
+        # 篡改活库：新增一条之后应被回滚掉
+        store.add_memory_text("回滚后不应存在的记忆", source="user")
+        assert len(store.live_memory_ids()) == 2
+
+        errors = []
+        stop = threading.Event()
+
+        def reader():
+            try:
+                while not stop.is_set():
+                    store.search("成都", top_k=3)
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=reader)
+        t.start()
+        try:
+            for _ in range(3):
+                assert adapter.rollback_safe(snapshot) is True
+                assert adapter.verify_action("rebuild_projection", "SAFE-RB-1")["live"] == 1
+        finally:
+            stop.set()
+            t.join(timeout=10)
+        assert errors == []
+        assert len(store.live_memory_ids()) == 1
+    finally:
+        store.close()
+

@@ -1878,3 +1878,114 @@ def test_s10_tool_path_keeps_unstamped_legacy_row(store):
     assert out.get("event") == "ADD"
     assert _live_texts(store) == ["我住西安", "我住长沙"]
     assert _is_superseded(store, "我住长沙") is False
+
+
+# ---------- P0-5：SQLiteStore 共享连接加锁 / 事务回滚 / close / busy_timeout ----------
+
+
+def test_sqlite_store_tx_rolls_back_on_exception(store):
+    """P0-5：_db_tx 中途抛错必须 rollback，不留未决事务，后续正常写入不提交脏数据。"""
+    store.add_memory_text("正常基线记忆", source="user")
+    with pytest.raises(RuntimeError, match="injected"):
+        with store._db_tx() as conn:
+            conn.execute(
+                "INSERT INTO memories (id, text, metadata_json, created_at)"
+                " VALUES (?, ?, ?, ?)",
+                ("dirty-tx-row", "半截脏数据", "{}", "2026-12-10T00:00:00+00:00"),
+            )
+            raise RuntimeError("injected")
+    assert store._conn.in_transaction is False
+    store.add_memory_text("后续正常记忆", source="user")
+    with store._db_read() as conn:
+        row = conn.execute(
+            "SELECT id FROM memories WHERE id=?", ("dirty-tx-row",)
+        ).fetchone()
+    assert row is None
+
+
+def test_sqlite_store_multithread_search_save_self_check_no_errors(tmp_path, monkeypatch):
+    """P0-5：多线程并发高频执行 search / save_turn / run_self_check，零 ProgrammingError/零崩溃。"""
+    import threading
+
+    def _fast_embed(self, text):
+        h = abs(hash(text or "")) % 100
+        return np.array([1.0, float(h) / 100.0], dtype="float32")
+
+    monkeypatch.setattr(SQLiteStore, "_embed_text", _fast_embed)
+    s = SQLiteStore(memory_dir=str(tmp_path / "memory_mt"))
+    try:
+        for i in range(5):
+            s.add_memory_text(f"我喜欢吃第{i}种美食", source="user")
+
+        errors = []
+        barrier = threading.Barrier(6)
+
+        def worker_search(idx):
+            try:
+                barrier.wait(timeout=5)
+                for j in range(15):
+                    s.search(f"美食 {idx} {j}", top_k=3)
+            except Exception as exc:
+                errors.append(("search", idx, exc))
+
+        def worker_save(idx):
+            try:
+                barrier.wait(timeout=5)
+                for j in range(8):
+                    s.save_turn(
+                        [{"role": "user", "content": f"我今天去过第{idx}-{j}个公园"}],
+                        turn_id=f"mt-{idx}-{j}",
+                    )
+            except Exception as exc:
+                errors.append(("save_turn", idx, exc))
+
+        def worker_self_check(idx):
+            try:
+                barrier.wait(timeout=5)
+                for _ in range(10):
+                    s.run_self_check(include_model_judge=False)
+            except Exception as exc:
+                errors.append(("self_check", idx, exc))
+
+        threads = [
+            threading.Thread(target=worker_search, args=(0,)),
+            threading.Thread(target=worker_search, args=(1,)),
+            threading.Thread(target=worker_save, args=(2,)),
+            threading.Thread(target=worker_save, args=(3,)),
+            threading.Thread(target=worker_self_check, args=(4,)),
+            threading.Thread(target=worker_self_check, args=(5,)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+            assert not t.is_alive()
+        assert errors == []
+    finally:
+        s.close()
+
+
+def test_sqlite_store_close_idempotent_and_busy_timeout(tmp_path, monkeypatch):
+    """P0-5：PRAGMA busy_timeout>=5000，且 close() 幂等并释放 Windows WAL 文件句柄。"""
+    from pathlib import Path
+
+    monkeypatch.setattr(
+        SQLiteStore,
+        "_embed_text",
+        lambda self, text: np.array([1.0, 0.0], dtype="float32"),
+    )
+    mem_dir = tmp_path / "memory_close"
+    s = SQLiteStore(memory_dir=str(mem_dir))
+    with s._db_read() as conn:
+        timeout_val = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+    assert timeout_val >= 5000
+    s.add_memory_text("我喜欢散步", source="user")
+    db_path = Path(s.db_path)
+    s.close()
+    s.close()  # 幂等
+    for suffix in ("", "-wal", "-shm"):
+        p = Path(f"{db_path}{suffix}")
+        if p.exists():
+            p.unlink()
+    assert not db_path.exists()
+
