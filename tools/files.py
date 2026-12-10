@@ -141,9 +141,7 @@ class Workspace:
                 return None, True
         except PermissionDenied:
             return None, True
-        backup_dir = self.root / ".backups"
-        if backup_dir.exists() or backup_dir.is_symlink():
-            resolve_in_workspace(self.root, ".backups")
+        backup_dir = resolve_in_workspace(self.root, ".backups")
         backup_dir.mkdir(parents=True, exist_ok=True)
         # 备份名里的路径用 %2F 式转义（_encode_backup_name）：以前是把 /
         # 换成 __，a/b.txt 和字面就叫 a__b.txt 的文件会撞同一个备份名。
@@ -376,9 +374,7 @@ class Workspace:
         # resolve_link_parent_in_workspace 拦住工作区外的链接本体（P0-3）。
         is_link = raw.is_symlink()
         if not permanent:
-            trash_dir = self.root / ".trash"
-            if trash_dir.exists() or trash_dir.is_symlink():
-                resolve_in_workspace(self.root, ".trash")
+            resolve_in_workspace(self.root, ".trash")
             if _is_under_special_dir(self.root, rel_path, ".trash"):
                 raise ToolError(
                     f"文件已在回收站 .trash/ 内，禁止再次移入回收站（请恢复或显式 permanent=True 彻底删除）：{rel_path}"

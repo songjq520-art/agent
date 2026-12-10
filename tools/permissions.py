@@ -172,9 +172,11 @@ def _norm_posix_rel(path_str):
 def _special_dir_targets(root):
     """解析工作区内 .trash / .backups / .audit 的真实目标（含 symlink/junction）。"""
     targets = {}
+    isjunction = getattr(os.path, "isjunction", None)
     for name in (".trash", ".backups", ".audit"):
         special = root / name
-        if not (special.exists() or special.is_symlink()):
+        is_junc = bool(isjunction(special)) if isjunction is not None else False
+        if not (special.exists() or special.is_symlink() or is_junc):
             continue
         try:
             real = special.resolve()

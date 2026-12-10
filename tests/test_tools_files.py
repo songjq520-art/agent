@@ -557,7 +557,7 @@ def test_trash_and_backups_symlink_cannot_bypass_env_protection(ws):
 
 
 def test_trash_or_backups_junction_outside_workspace_refused(ws, tmp_path):
-    """P0-2 补修：.trash / .backups 指向工作区外的 junction 时，delete/覆盖备份必须拒绝。"""
+    """P0-2 补修：.trash / .backups 指向工作区外的 junction（含悬空目标）时，delete/覆盖备份必须拒绝。"""
     outside_trash = tmp_path / "outside_trash"
     outside_backups = tmp_path / "outside_backups"
     outside_trash.mkdir()
@@ -574,6 +574,16 @@ def test_trash_or_backups_junction_outside_workspace_refused(ws, tmp_path):
         ws.delete("plain.txt", permanent=False, confirmed=True)
     assert list(outside_trash.iterdir()) == []
     assert (ws.root / "plain.txt").exists()
+
+    # 自审补充：即使外部目标目录已被删掉（悬空 junction），仍不得被 mkdir/写入越界目录
+    outside_trash.rmdir()
+    outside_backups.rmdir()
+    with pytest.raises(PermissionDenied):
+        ws.write_text("plain.txt", "v2\n", overwrite=True, confirmed=True)
+    assert not outside_backups.exists()
+    with pytest.raises(PermissionDenied):
+        ws.delete("plain.txt", permanent=False, confirmed=True)
+    assert not outside_trash.exists()
 
 
 # ---------- P0-3：禁止删除/移动工作区外的符号链接 ----------
