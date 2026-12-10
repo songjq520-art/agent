@@ -414,3 +414,69 @@ def test_edit_text_confirms_before_matching_content(ws):
     with pytest.raises(NeedsConfirmation):
         ws.edit_text("note.txt", "alpha", "x", confirmed=False)
 
+
+# ---------- P0-3：禁止删除/移动工作区外的符号链接 ----------
+
+
+def test_delete_outside_symlink_pointing_inside_refused(ws, tmp_path):
+    """P0-3（真符号链接）：工作区外指向工作区内的 symlink，相对/绝对路径均拒绝删除或移入回收站。"""
+    inside = ws.root / "inside.txt"
+    inside.write_text("safe\n", encoding="utf-8")
+    outside_link = tmp_path / "outside_link"
+    _symlink_or_skip(outside_link, inside)
+    for target in ("../outside_link", str(outside_link)):
+        for permanent in (True, False):
+            with pytest.raises(PermissionDenied):
+                ws.delete(target, permanent=permanent, confirmed=True)
+            assert outside_link.is_symlink()
+    assert inside.exists()
+
+
+def test_delete_outside_symlink_pointing_inside_refused_without_privileges(ws, tmp_path, monkeypatch):
+    """P0-3（无特权兜底单测）：不依赖 OS 创建真实 symlink，必跑验证外部 symlink 被拒且不删不移。"""
+    inside = ws.root / "inside.txt"
+    inside.write_text("safe\n", encoding="utf-8")
+    outside_link = (tmp_path / "outside_link").resolve()
+    outside_link.write_text("placeholder", encoding="utf-8")
+
+    real_resolve = Path.resolve
+    real_is_symlink = Path.is_symlink
+
+    def fake_resolve(self, *args, **kwargs):
+        norm = Path(os.path.normpath(str(self)))
+        if norm == outside_link:
+            return inside.resolve()
+        return real_resolve(self, *args, **kwargs)
+
+    def fake_is_symlink(self):
+        norm = Path(os.path.normpath(str(self)))
+        if norm == outside_link:
+            return True
+        return real_is_symlink(self)
+
+    monkeypatch.setattr(Path, "resolve", fake_resolve)
+    monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
+
+    for target in ("../outside_link", str(outside_link)):
+        for permanent in (True, False):
+            with pytest.raises(PermissionDenied):
+                ws.delete(target, permanent=permanent, confirmed=True)
+    assert outside_link.exists()
+    assert inside.exists()
+
+
+def test_resolve_link_parent_in_workspace_direct(tmp_path):
+    """P0-3：resolve_link_parent_in_workspace 放行工作区内路径、拦截工作区外父目录。"""
+    from tools.permissions import resolve_link_parent_in_workspace
+
+    root = (tmp_path / "ws").resolve()
+    root.mkdir()
+    (root / "sub").mkdir()
+    assert resolve_link_parent_in_workspace(root, "a.txt") == root / "a.txt"
+    assert resolve_link_parent_in_workspace(root, "sub/b.txt") == root / "sub" / "b.txt"
+    with pytest.raises(PermissionDenied):
+        resolve_link_parent_in_workspace(root, "../outside_link")
+    with pytest.raises(PermissionDenied):
+        resolve_link_parent_in_workspace(root, str(tmp_path / "outside_link"))
+
+

@@ -35,6 +35,7 @@ from tools.permissions import (
     confirmation_scope_for_file,
     resolve_confirmation,
     resolve_in_workspace,
+    resolve_link_parent_in_workspace,
 )
 
 _MAX_READ_LINES = 2000
@@ -353,6 +354,7 @@ class Workspace:
         受保护内容，有就拒绝；进回收站那路可恢复，允许继续，但结果和
         审计里注明里面含受保护内容。"""
         self._check(rel_path, "delete")
+        raw = resolve_link_parent_in_workspace(self.root, rel_path)
         path = resolve_in_workspace(self.root, rel_path)
         if path == self.root:
             raise ToolError("不能删工作区根目录本身")
@@ -361,8 +363,8 @@ class Workspace:
         # 5 号：先看没解析过的原始路径是不是符号链接——resolve 会把链接
         # 解析成目标路径，再 unlink/rmtree 删的就是目标（实测：链接还在，
         # 目标文件没了）。是链接就只删链接本身，不动目标；指着目录的链接
-        # 也一样，不用 recursive。_check 已经拦住了解析后在工作区外的目标。
-        raw = Path(os.path.normpath(Path(rel_path) if Path(rel_path).is_absolute() else (self.root / rel_path)))
+        # 也一样，不用 recursive。_check 已经拦住了解析后在工作区外的目标，
+        # resolve_link_parent_in_workspace 拦住工作区外的链接本体（P0-3）。
         is_link = raw.is_symlink()
         if not permanent:
             in_trash = False

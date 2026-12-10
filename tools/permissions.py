@@ -21,6 +21,7 @@
 # 第一批先做到“误操作伤不到电脑”。
 
 import base64
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -135,6 +136,25 @@ def resolve_in_workspace(workspace_root, rel_path):
     if resolved != root and root not in resolved.parents:
         raise PermissionDenied(f"路径超出工作区，拒绝：{rel_path}")
     return resolved
+
+
+def resolve_link_parent_in_workspace(workspace_root, rel_path):
+    """校验未解析路径（符号链接本体所在父目录）必须落在工作区根目录内（P0-3）。
+
+    resolve_in_workspace 会跟随符号链接并校验最终目标在工作区内；
+    对 delete 等会直接操作未解析路径 raw 的入口，还必须确认 raw.parent.resolve()
+    也在工作区内，防止误删或移走工作区外指向工作区内的符号链接。
+    返回未解析的规范路径 raw。
+    """
+    root = Path(workspace_root).resolve()
+    candidate = Path(rel_path)
+    raw = Path(os.path.normpath(candidate if candidate.is_absolute() else (root / candidate)))
+    if raw == root:
+        return raw
+    parent_resolved = raw.parent.resolve()
+    if parent_resolved != root and root not in parent_resolved.parents:
+        raise PermissionDenied(f"路径超出工作区，拒绝：{rel_path}")
+    return raw
 
 
 def classify_path(workspace_root, rel_path, action):
