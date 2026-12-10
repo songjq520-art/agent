@@ -767,14 +767,53 @@ class SQLiteStore:
             }
 
     def restore_from_backup(self, backup_path):
-        """持锁从备份库恢复当前活跃连接，恢复前先清理未决事务。"""
+        """持锁从备份库恢复当前活跃连接，覆盖前校验备份完整且含必需表（P0-5）。
+
+        备份缺失、为空、非 SQLite、quick_check 失败或缺少必需表时明确抛错，
+        绝不覆盖活库、不报成功、不在缺失路径静默新建空库。
+        """
         with self._lock:
             if self._conn is None:
                 raise RuntimeError("SQLiteStore connection is closed")
-            if self._conn.in_transaction:
-                self._conn.rollback()
-            src = sqlite3.connect(str(backup_path))
+            if not backup_path:
+                raise FileNotFoundError("备份路径为空，拒绝恢复")
+            bp = Path(backup_path)
+            if not bp.exists() or not bp.is_file():
+                raise FileNotFoundError(f"备份文件不存在或不是普通文件：{bp}")
+            if bp.stat().st_size == 0:
+                raise ValueError(f"备份文件为空，拒绝恢复：{bp}")
+            uri = bp.resolve().as_uri() + "?mode=ro"
+            src = sqlite3.connect(uri, uri=True)
             try:
+                qc_rows = src.execute("PRAGMA quick_check").fetchall()
+                if not qc_rows or any(
+                    str(row[0] or "").lower() != "ok" for row in qc_rows
+                ):
+                    raise ValueError(f"备份库 quick_check 未通过：{qc_rows}")
+                tables = {
+                    row[0]
+                    for row in src.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                }
+                required_tables = {"memories", "vector_cache"}
+                missing_tables = sorted(required_tables - tables)
+                if missing_tables:
+                    raise ValueError(
+                        f"备份库缺少必需表：{', '.join(missing_tables)}"
+                    )
+                mem_cols = {
+                    row[1]
+                    for row in src.execute("PRAGMA table_info(memories)").fetchall()
+                }
+                required_cols = {"id", "text", "metadata_json", "created_at"}
+                missing_cols = sorted(required_cols - mem_cols)
+                if missing_cols:
+                    raise ValueError(
+                        f"备份库 memories 表缺少必需列：{', '.join(missing_cols)}"
+                    )
+                if self._conn.in_transaction:
+                    self._conn.rollback()
                 src.backup(self._conn)
             finally:
                 src.close()
@@ -3073,7 +3112,7 @@ class SQLiteStore:
         """把判官归并结论写进两行 metadata（缓存 + 审计留痕）。
 
         本行写进传进来的 meta dict（_record_occurrence 收尾落盘）；
-        对方行现读现写（不提交，跟着调用方的提交一起走）。写失败
+        对方行现读现写并独立提交（_db_tx），避免遗留未决事务。写失败
         只记日志：结论丢了下次重问，不许拖垮计数主流程。
         """
         try:
@@ -3090,8 +3129,8 @@ class SQLiteStore:
                 theirs = {}
                 other_meta[self._SAME_FACT_META_KEY] = theirs
             theirs[memory_id] = record
-            with self._lock:
-                self._conn.execute(
+            with self._db_tx() as conn:
+                conn.execute(
                     "UPDATE memories SET metadata_json=? WHERE id=?",
                     (json.dumps(other_meta, ensure_ascii=False), other_id),
                 )
@@ -5983,10 +6022,11 @@ class SQLiteStore:
                 existing_meta["last_used_at"] = _now_iso()
                 if revived:
                     existing_meta["decay_state"] = _decay.DECAY_STATE_VERBATIM
-                self._conn.execute(
-                    "UPDATE memories SET metadata_json=? WHERE id=?",
-                    (json.dumps(existing_meta, ensure_ascii=False), existing_id),
-                )
+                with self._db_tx() as conn:
+                    conn.execute(
+                        "UPDATE memories SET metadata_json=? WHERE id=?",
+                        (json.dumps(existing_meta, ensure_ascii=False), existing_id),
+                    )
                 if revived:
                     try:
                         _ledger.append_event(

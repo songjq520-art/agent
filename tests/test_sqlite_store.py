@@ -1989,3 +1989,182 @@ def test_sqlite_store_close_idempotent_and_busy_timeout(tmp_path, monkeypatch):
             p.unlink()
     assert not db_path.exists()
 
+
+def test_restore_from_backup_rejects_missing_corrupt_and_missing_tables_without_touching_live_db(
+    store, tmp_path
+):
+    """P0-5 补修：restore_from_backup 拒绝缺失/空/非 SQLite/损坏/缺表备份，活库不变；有效备份正常恢复。"""
+    import sqlite3
+
+    store.add_memory_text("活库基线记忆A", source="user")
+    store.add_memory_text("活库基线记忆B", source="user")
+
+    def _snapshot_rows():
+        with store._db_read() as conn:
+            return conn.execute(
+                "SELECT id, text, metadata_json, created_at FROM memories ORDER BY id"
+            ).fetchall()
+
+    baseline_rows = _snapshot_rows()
+    assert len(baseline_rows) == 2
+
+    # 1. 缺失备份：不得静默建空文件、不得覆盖活库、不得报成功
+    missing_path = tmp_path / "missing_backup.sqlite3"
+    with pytest.raises((FileNotFoundError, ValueError, sqlite3.Error)):
+        store.restore_from_backup(missing_path)
+    assert not missing_path.exists()
+    assert _snapshot_rows() == baseline_rows
+
+    # 2. 0 字节空文件
+    empty_path = tmp_path / "empty.sqlite3"
+    empty_path.write_bytes(b"")
+    with pytest.raises((ValueError, sqlite3.Error)):
+        store.restore_from_backup(empty_path)
+    assert _snapshot_rows() == baseline_rows
+
+    # 3. 非 SQLite 垃圾文件
+    garbage_path = tmp_path / "garbage.sqlite3"
+    garbage_path.write_text("this is not a sqlite database!", encoding="utf-8")
+    with pytest.raises((ValueError, sqlite3.Error)):
+        store.restore_from_backup(garbage_path)
+    assert _snapshot_rows() == baseline_rows
+
+    # 4. 构造有效备份，另做一份损坏副本
+    valid_backup = tmp_path / "valid_backup.sqlite3"
+    with store._db_read() as conn:
+        dst = sqlite3.connect(str(valid_backup))
+        try:
+            conn.backup(dst)
+        finally:
+            dst.close()
+
+    corrupt_path = tmp_path / "corrupt_backup.sqlite3"
+    raw_bytes = bytearray(valid_backup.read_bytes())
+    assert len(raw_bytes) >= 4096
+    # 保留 SQLite 头部魔数但破坏后续页面内容，使 quick_check 失败
+    for i in range(4096, min(len(raw_bytes), 8192)):
+        raw_bytes[i] = 0xFF
+    corrupt_path.write_bytes(bytes(raw_bytes))
+    with pytest.raises((ValueError, sqlite3.Error)):
+        store.restore_from_backup(corrupt_path)
+    assert _snapshot_rows() == baseline_rows
+
+    # 5. 合法 SQLite 但缺少必需表
+    wrong_schema = tmp_path / "wrong_schema.sqlite3"
+    c = sqlite3.connect(str(wrong_schema))
+    try:
+        c.execute("CREATE TABLE unrelated (k TEXT PRIMARY KEY)")
+        c.commit()
+    finally:
+        c.close()
+    with pytest.raises(ValueError, match="必需表"):
+        store.restore_from_backup(wrong_schema)
+    assert _snapshot_rows() == baseline_rows
+
+    # 6. 只有 memories 表但缺少 vector_cache 表
+    partial_schema = tmp_path / "partial_schema.sqlite3"
+    c = sqlite3.connect(str(partial_schema))
+    try:
+        c.execute("CREATE TABLE memories (id TEXT PRIMARY KEY, text TEXT)")
+        c.commit()
+    finally:
+        c.close()
+    with pytest.raises(ValueError):
+        store.restore_from_backup(partial_schema)
+    assert _snapshot_rows() == baseline_rows
+
+    # 7. 有效备份仍可正常恢复
+    store.add_memory_text("活库后续新增记忆C", source="user")
+    assert len(_snapshot_rows()) == 3
+    assert store.restore_from_backup(valid_backup) is True
+    assert _snapshot_rows() == baseline_rows
+    assert store._conn.in_transaction is False
+
+
+def test_store_same_fact_verdict_commits_and_leaves_no_open_transaction(store):
+    """P0-5 补修：_store_same_fact_verdict 写完对方行后立即提交，无未决事务，后续 rollback 不撤销。"""
+    a = store.add_memory_text("我喜欢喝美式咖啡", source="user")
+    b = store.add_memory_text("我爱喝黑咖啡", source="user")
+    id_a, id_b = a["id"], b["id"]
+
+    with store._db_read() as conn:
+        meta_a = json.loads(
+            conn.execute("SELECT metadata_json FROM memories WHERE id=?", (id_a,)).fetchone()[0]
+        )
+        meta_b = json.loads(
+            conn.execute("SELECT metadata_json FROM memories WHERE id=?", (id_b,)).fetchone()[0]
+        )
+
+    record = {"same": True, "provider": "mock", "model": "mock", "at": "2026-12-10T00:00:00Z"}
+    store._store_same_fact_verdict(id_a, meta_a, id_b, meta_b, record)
+    assert store._conn.in_transaction is False
+
+    # 后续失败事务触发 rollback，不得撤销已提交的对方行结论
+    with pytest.raises(RuntimeError, match="after-verdict"):
+        with store._db_tx() as conn:
+            conn.execute(
+                "UPDATE memories SET text=? WHERE id=?", ("不应落盘", id_a)
+            )
+            raise RuntimeError("after-verdict")
+    store._conn.rollback()
+
+    with store._db_read() as conn:
+        persisted_b = json.loads(
+            conn.execute("SELECT metadata_json FROM memories WHERE id=?", (id_b,)).fetchone()[0]
+        )
+    assert persisted_b.get(store._SAME_FACT_META_KEY, {}).get(id_a, {}).get("same") is True
+
+
+def test_apply_correction_result_reuse_existing_commits_and_leaves_no_open_transaction(store):
+    """P0-5 补修：_apply_correction_result 复用已有活记忆（含早退 pending_question 路）须正确提交，
+    不留未决事务，后续 rollback 不撤销已提交数据。"""
+    from memory import decay as _decay
+
+    old_res = store.add_memory_text("我住在广州", source="inferred")
+    old_id = old_res["id"]
+    exist_res = store.add_memory_text("我住在杭州", source="user")
+    existing_id = exist_res["id"]
+
+    with store._db_tx() as conn:
+        old_meta = json.loads(
+            conn.execute("SELECT metadata_json FROM memories WHERE id=?", (old_id,)).fetchone()[0]
+        )
+        exist_meta = json.loads(
+            conn.execute("SELECT metadata_json FROM memories WHERE id=?", (existing_id,)).fetchone()[0]
+        )
+        exist_meta["decay_state"] = _decay.DECAY_STATE_DORMANT
+        conn.execute(
+            "UPDATE memories SET metadata_json=? WHERE id=?",
+            (json.dumps(exist_meta, ensure_ascii=False), existing_id),
+        )
+    assert store._conn.in_transaction is False
+
+    out = store._apply_correction_result(
+        "我住在杭州",
+        old_id,
+        "我住在广州",
+        old_meta,
+        same_text=False,
+        candidates=[old_id],
+        status="updated",
+        source="user",
+        layer="single",
+    )
+    assert out["status"] == "pending_question"
+    assert out["memory_id"] == existing_id
+    assert store._conn.in_transaction is False
+
+    # 后续 rollback 不得撤销已复活/刷新后的 metadata
+    with pytest.raises(RuntimeError, match="after-reuse"):
+        with store._db_tx() as conn:
+            conn.execute("UPDATE memories SET text=? WHERE id=?", ("不应落盘", old_id))
+            raise RuntimeError("after-reuse")
+    store._conn.rollback()
+
+    with store._db_read() as conn:
+        persisted = json.loads(
+            conn.execute("SELECT metadata_json FROM memories WHERE id=?", (existing_id,)).fetchone()[0]
+        )
+    assert persisted.get("decay_state") == _decay.DECAY_STATE_VERBATIM
+
+
