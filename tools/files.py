@@ -314,6 +314,7 @@ class Workspace:
         # 没上限会被一个大文件直接读爆。
         if path.stat().st_size > _MAX_FILE_BYTES:
             raise ToolError(f"文件太大（>{_MAX_FILE_BYTES // (1024 * 1024)}MB），先拒绝：{rel_path}")
+        confirm_source = self._confirm("edit", rel_path, f"改文件 {rel_path}", confirmed, actor, origin)
         try:
             text = path.read_bytes().decode("utf-8")
         except UnicodeDecodeError as exc:
@@ -323,7 +324,6 @@ class Workspace:
             raise ToolError(f"旧串在文件里找不到，没改：{rel_path}")
         if count > 1:
             raise ToolError(f"旧串在文件里出现了 {count} 次，不唯一，没改（请写更具体的旧串）：{rel_path}")
-        confirm_source = self._confirm("edit", rel_path, f"改文件 {rel_path}", confirmed, actor, origin)
         before_sha = sha256_file(path)
         backup, backup_skipped = self._backup(path, rel_path)
         self._atomic_write(path, text.replace(old, new, 1))
@@ -364,6 +364,25 @@ class Workspace:
         # 也一样，不用 recursive。_check 已经拦住了解析后在工作区外的目标。
         raw = Path(os.path.normpath(Path(rel_path) if Path(rel_path).is_absolute() else (self.root / rel_path)))
         is_link = raw.is_symlink()
+        if not permanent:
+            in_trash = False
+            try:
+                rel_resolved = path.relative_to(self.root)
+                if rel_resolved.parts and rel_resolved.parts[0].lower() == ".trash":
+                    in_trash = True
+            except ValueError:
+                pass
+            if is_link:
+                try:
+                    rel_raw = raw.relative_to(self.root)
+                    if rel_raw.parts and rel_raw.parts[0].lower() == ".trash":
+                        in_trash = True
+                except ValueError:
+                    pass
+            if in_trash:
+                raise ToolError(
+                    f"文件已在回收站 .trash/ 内，禁止再次移入回收站（请恢复或显式 permanent=True 彻底删除）：{rel_path}"
+                )
         if is_link:
             # 链接本身就是一条目录项（哪怕目标已经没了、链接悬空），不用再查 exists()。
             pass

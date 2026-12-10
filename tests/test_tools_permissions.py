@@ -74,14 +74,20 @@ def test_resolve_symlink_escape_rejected(tmp_path):
 def test_env_write_only(tmp_path):
     root = tmp_path / "ws"
     root.mkdir()
-    allowed, _ = classify_path(root, ".env", "read")
-    assert not allowed
-    for action in ("write", "edit", "delete"):
+    for action in ("read", "edit"):
+        allowed, reason = classify_path(root, ".env", action)
+        assert not allowed, action
+        assert "次" not in reason
+    for action in ("write", "delete"):
         allowed, _ = classify_path(root, ".env", action)
         assert allowed, action
     allowed, _ = classify_path(root, ".env.local", "read")
     assert not allowed
+    allowed, _ = classify_path(root, ".env.local", "edit")
+    assert not allowed
     allowed, _ = classify_path(root, "sub/.env.production", "read")
+    assert not allowed
+    allowed, _ = classify_path(root, "sub/.env.production", "edit")
     assert not allowed
 
 
@@ -490,3 +496,35 @@ def test_audit_backups_case_insensitive(tmp_path):
         root, ".Backups/.ENV_20260101T000000000000.bak", "read"
     )
     assert not allowed
+
+
+# ---------- P0-2：.env 多次进回收站绕过 + edit 彻底禁止 ----------
+
+
+def test_original_from_trash_name_strips_nested_timestamps():
+    from tools.permissions import _original_from_trash_name
+
+    assert (
+        _original_from_trash_name(
+            ".env_20261210T000000000000_20261210T000001000000"
+        )
+        == ".env"
+    )
+    assert (
+        _original_from_trash_name(
+            ".env_20261210T000000000000_20261210T000001000000_20261210T000002000000"
+        )
+        == ".env"
+    )
+    assert _original_from_trash_name("plain.txt") is None
+
+
+def test_nested_trash_env_blocked_for_read_and_edit(tmp_path):
+    root = tmp_path / "ws"
+    root.mkdir()
+    nested = ".trash/.env_20261210T000000000000_20261210T000001000000"
+    for action in ("read", "edit"):
+        allowed, reason = classify_path(root, nested, action)
+        assert not allowed, (nested, action)
+        assert "次" not in reason
+

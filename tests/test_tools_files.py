@@ -5,6 +5,7 @@
 # 全部离线，只碰临时目录，不产生费用。
 
 import os
+from pathlib import Path
 
 import pytest
 
@@ -205,12 +206,22 @@ def test_env_file_not_backed_up(ws):
         ws.read_text(".env")
 
 
-def test_env_edit_does_not_back_up(ws):
-    # 改 .env 也不备份：edit 走的也是同一份备份逻辑。
-    ws.write_text(".env", "TAVILY_API_KEY=tvly-fake-old\n", confirmed=True)
-    ws.edit_text(".env", "tvly-fake-old", "tvly-fake-new", confirmed=True)
+def test_env_edit_rejected_without_leaking_count(ws):
+    # P0-2 口径：.env 彻底禁止 edit，且报错不返回命中次数，不建备份、不改原文件。
+    ws.write_text(".env", "TAVILY_API_KEY=tvly-fake-old\nEXTRA=tvly-fake-old\n", confirmed=True)
+    for confirmed in (False, True):
+        for probe in ("tvly-fake-old", "nonexistent-probe"):
+            with pytest.raises(PermissionDenied) as exc_info:
+                ws.edit_text(".env", probe, "tvly-fake-new", confirmed=confirmed)
+            msg = str(exc_info.value)
+            assert "次" not in msg
+            assert "找不到" not in msg
+            assert "不唯一" not in msg
     backups = list((ws.root / ".backups").glob("*")) if (ws.root / ".backups").exists() else []
     assert backups == []
+    assert (ws.root / ".env").read_text(encoding="utf-8") == (
+        "TAVILY_API_KEY=tvly-fake-old\nEXTRA=tvly-fake-old\n"
+    )
 
 
 def test_backup_named_like_env_cannot_be_read(ws):
@@ -373,3 +384,33 @@ def test_delete_dangling_symlink(ws):
     _symlink_or_skip(link, ws.root / "gone.txt")
     ws.delete("dangling.txt", permanent=True, confirmed=True)
     assert not link.exists() and not link.is_symlink()
+
+
+# ---------- P0-2：二次回收站阻断 + edit_text 确认前置 ----------
+
+
+def test_double_trash_delete_env_rejected_and_unreadable(ws):
+    """P0-2：连续对 .env 非永久删除两次，第二次被拒绝且回收站副本不可读。"""
+    ws.write_text(".env", "FAKE_SECRET=top-secret\n", confirmed=True)
+    first = ws.delete(".env", permanent=False, confirmed=True)
+    trashed_name = Path(first["destination"]).name
+    trashed_rel = f".trash/{trashed_name}"
+    with pytest.raises(ToolError, match="回收站"):
+        ws.delete(trashed_rel, permanent=False, confirmed=True)
+    with pytest.raises(PermissionDenied):
+        ws.read_text(trashed_rel)
+    with pytest.raises(PermissionDenied):
+        ws.edit_text(trashed_rel, "top-secret", "x", confirmed=True)
+    # 显式 permanent=True 彻底删除回收站里的旧文件仍然允许
+    ws.delete(trashed_rel, permanent=True, confirmed=True)
+    assert not (ws.root / trashed_rel).exists()
+
+
+def test_edit_text_confirms_before_matching_content(ws):
+    """P0-2：未确认前不读取文件、不通过报错泄露旧串是否存在或出现次数。"""
+    ws.write_text("note.txt", "alpha alpha\n", confirmed=True)
+    with pytest.raises(NeedsConfirmation):
+        ws.edit_text("note.txt", "missing-string", "x", confirmed=False)
+    with pytest.raises(NeedsConfirmation):
+        ws.edit_text("note.txt", "alpha", "x", confirmed=False)
+

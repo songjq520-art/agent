@@ -90,11 +90,17 @@ _TRASH_NAME_RE = re.compile(r"^(.*)_(\d{8}T\d{12})$")
 
 def _original_from_trash_name(filename):
     """把 .trash/ 里的文件名还原成它删除前的原名。
+    循环剥离末尾所有 _<时间戳> 后缀，防止嵌套改名绕过权限判断（P0-2）。
     还原不出来（不是我们生成的回收站名）返回 None。"""
-    match = _TRASH_NAME_RE.match(filename)
-    if not match:
-        return None
-    return match.group(1)
+    current = filename
+    stripped_any = False
+    while True:
+        match = _TRASH_NAME_RE.match(current)
+        if not match:
+            break
+        current = match.group(1)
+        stripped_any = True
+    return current if stripped_any else None
 
 
 def _original_from_backup_name(filename):
@@ -138,7 +144,7 @@ def classify_path(workspace_root, rel_path, action):
     规则（按顺序查，先查到的先生效）：
       1. 超出工作区 → 拒绝。
       2. 密钥文件（.git/、.ssh/、*.pem、*.key、id_rsa*）→ 一律拒绝。
-      3. .env 类文件 → 只写不读：读拒绝，写/改/删允许。
+      3. .env 类文件 → 只写不读：读/改（edit）拒绝，覆写（write）/删允许。
       4. .audit/ 目录 → 只读不写：审计日志不能用文件工具直接改。
       5. 其他 → 允许。
     密钥/.env 的判断看解析后的真实路径（工作区里的相对部分），
@@ -172,8 +178,9 @@ def classify_path(workspace_root, rel_path, action):
             check_rel = Path(original, *relative.parts[2:])
     if _is_secret_blocked(check_rel):
         return False, f"密钥文件，禁止{action}：{rel_path}"
-    if _is_env_file(check_rel) and action == "read":
-        return False, f".env 文件只写不读，禁止读取：{rel_path}"
+    if _is_env_file(check_rel) and action in ("read", "edit"):
+        verb = "读取" if action == "read" else "编辑"
+        return False, f".env 文件只写不读，禁止{verb}：{rel_path}"
     if relative.parts and relative.parts[0].lower() == ".audit" and action in ("write", "edit", "delete"):
         return False, "审计日志不可直接改写，请走审计接口"
     return True, ""
