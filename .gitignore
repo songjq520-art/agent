@@ -1,0 +1,81 @@
+# .gitignore（Git 忽略配置文件）
+# 作用：告诉 Git 哪些文件不要传到 GitHub，不要把敏感信息传上去。
+# 注意：.env.example 不在这里，不要把它忽略掉。
+
+# 真实环境变量文件（里面有 API Key，绝对不能上传）
+.env
+.env.*
+# 例外：.env.example 是示例文件，没有真实密钥，可以上传
+!.env.example
+
+# 清理钥匙文件（.cleanup/cleanup_key，里面是清理预览的 HMAC 钥匙，绝对不能上传）
+.cleanup/
+
+# Python 缓存文件
+__pycache__/
+*.py[cod]
+*.pyo
+
+# 虚拟环境
+.venv/
+venv/
+
+# 运行日志（里面可能有调用记录）
+logs/*
+# 例外：保留 logs/.gitkeep，让空文件夹能被 Git 保留
+!logs/.gitkeep
+# 预算累计文件也在 logs/ 下，上面 logs/* 已忽略
+
+# 本地记忆数据（私人记忆只保存在本地，不上传）
+# 注意：只忽略 JSON 数据文件和原子写入的临时文件（memories.json、memories.json.tmp-xxx），
+#       记忆的代码文件（memories.py、__init__.py）要上传，上面不要写 memory/*。
+#       规则用 memory/*.json*（后面多一个 *），这样 memories.json.tmp-xxx 这种临时文件也被忽略。
+memory/*.json*
+!memory/.gitkeep
+
+# 对话全文记录（38 号：每场对话一份全文，只保存在本地，不上传）
+memory/conversation_transcripts/
+
+# 技能考题成绩单存档（skills/evals.py 生成，本地验收材料，不上传；
+# memory/*.json* 的 * 不跨目录，盖不住这个子目录，单独写一行）
+memory/skill_evals/
+
+# 各人本地自己生成，不同步），memories-backup-*.json 是重嵌脚本的备份。
+memory/memories-backup-*.json
+
+# 工具循环的任务状态（进行中的任务、等确认的卡，只保存在本地，不上传）
+# 注意：只忽略 tasks.json 数据文件和原子写入的临时文件，
+#       任务存储的代码（task_store.py、__init__.py）要上传。
+tasks/tasks.json
+tasks/tasks.json.tmp
+tasks/tasks.json.lock
+# 任务工单数据（Paperclip 借鉴②③，本地运行数据，同上口径）
+tasks/tickets.json
+tasks/tickets.json.lock
+
+# 工具审计日志（只保存在本地，不上传）
+.audit/
+
+# 临时文件
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+
+# 测试缓存
+.pytest_cache/
+.coverage
+htmlcov/
+memory/*.sqlite3*
+
+# 十二自备份的本地 zip（memory/drive_backup.py 生成，只在本机和网盘）
+memory/backups/
+
+# 运行时数据目录（本地运行数据，不上传；A+B 第 5 包补洞，2026-12-06）
+data/
+
+# 影子日志（整理员影子跑的本地痕迹，不上传；同上补洞）
+memory/shadow_journal/
+
+# 技能草稿区（未转正的技能草稿，只在本地，不上传；同上补洞）
+skill_drafts/

@@ -1,0 +1,1 @@
+{"servers":[{"args":["mcp"],"command":"scrapling","enabled":false,"name":"scrapling","timeout":120,"tools":{"make_request":{"needs_confirmation":false,"replay_safe":true,"risk_level":"low","side_effect_free":true}},"tools_allowlist":["make_request"],"transport":"stdio"}]}

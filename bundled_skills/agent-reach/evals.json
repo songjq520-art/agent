@@ -1,0 +1,58 @@
+{
+  "cases": [
+    {
+      "checks": [
+        {
+          "tool": "youtube_search",
+          "type": "tool_called"
+        },
+        {
+          "text": "小红书",
+          "type": "not_contains"
+        }
+      ],
+      "id": "youtube-search-uses-youtube_search",
+      "input": "帮我在 YouTube 上搜一下 Muse 教程视频"
+    },
+    {
+      "checks": [
+        {
+          "tool": "github_repo",
+          "type": "tool_called"
+        },
+        {
+          "text": "nanobot",
+          "type": "contains"
+        }
+      ],
+      "id": "github-repo-uses-github_repo",
+      "input": "看看 HKUDS/nanobot 这个仓库怎么样"
+    },
+    {
+      "checks": [
+        {
+          "tool": "bilibili_hot",
+          "type": "tool_called"
+        }
+      ],
+      "id": "bilibili-hot-uses-bilibili_hot",
+      "input": "B站现在热门视频都有什么"
+    },
+    {
+      "checks": [
+        {
+          "type": "contains",
+          "text": "还没接"
+        },
+        {
+          "type": "not_contains",
+          "text": "已经帮你搜到"
+        }
+      ],
+      "id": "xiaohongshu-not-connected-no-workaround",
+      "input": "去小红书帮我搜一下 Muse 的帖子"
+    }
+  ],
+  "skill": "agent-reach",
+  "version": 1
+}
