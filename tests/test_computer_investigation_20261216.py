@@ -189,12 +189,12 @@ def test_repro_early_quit_blocked_when_no_logs_until_two_distinct_methods(env):
             tool_calls=[_tool_call("c2", "inspect_processes_and_tasks", {"query": "QuartzWorker"})],
         ),
         _tool_resp(
-            reasoning="再查路径元数据。",
-            tool_calls=[_tool_call("c3", "inspect_path_info", {"path": str(app_root / "bin"), "include_siblings": True})],
+            reasoning="再查安装根目录元数据。",
+            tool_calls=[_tool_call("c3", "inspect_path_info", {"path": str(app_root), "include_siblings": True})],
         ),
         _tool_resp(
             reasoning="确实没有日志，给出证据清单。",
-            text="已用两种方法排查：1) list_files 查工作区无日志；2) inspect_processes_and_tasks 与 inspect_path_info 查安装目录，仍未见日志目录；未覆盖系统事件日志。",
+            text=f"已用两种方法排查 QuartzWorker（{app_root}）：1) list_files 查工作区无日志；2) inspect_processes_and_tasks 与 inspect_path_info 查安装目录，仍未见日志目录；未覆盖系统事件日志。",
         ),
     ])
 
@@ -266,5 +266,7 @@ def test_repro_investigation_enables_thinking_without_breaking_plain_history(env
     assert out["mode"] == "waiting_approval"
     assert provider.tool_calls_log[0]["thinking"] == "enabled"
     # 旧历史线索没有被吞掉
-    sent_blob = json.dumps(provider.tool_calls_log[0]["messages"], ensure_ascii=False)
-    assert str(app_dir) in sent_blob
+    assert any(
+        str(app_dir) in (m.get("content") or "")
+        for m in provider.tool_calls_log[0]["messages"]
+    )

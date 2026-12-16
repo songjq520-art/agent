@@ -120,6 +120,11 @@ def _classify_heuristic(text):
         return "hard", "连问两个问题"
     if len(text) > _LONG_QUESTION_CHARS:
         return "hard", f"问题太长（{len(text)}字）"
+    from tools.investigation import classify_investigation_task
+
+    inv = classify_investigation_task(text)
+    if inv.get("is_computer_investigation"):
+        return "hard", inv.get("reason") or "本机只读排查任务"
     return "easy", "日常问题"
 
 

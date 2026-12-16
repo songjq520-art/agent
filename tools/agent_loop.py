@@ -47,6 +47,7 @@
 #   - 每一轮模型调用都记工具账本（ledger="tool"），取消、超时、
 #     失败的轮次也记——钱花了就要有数。
 
+import copy
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
@@ -65,6 +66,18 @@ from tools.command_tool import register_command_tools
 from tools.fetch_tool import register_fetch_tool
 from tools.reach_tool import register_reach_tools
 from tools.file_tool import register_file_tools
+from tools.inspect_tool import register_inspect_tools
+from tools.investigation import (
+    INVESTIGATION_MAX_TOOL_CALLS,
+    MAX_INVESTIGATION_REMINDERS,
+    classify_investigation_task,
+    classify_tool_error,
+    evaluate_investigation_gate,
+    format_investigation_evidence_appendix,
+    init_investigation_state,
+    load_investigation_skill,
+    update_investigation_state,
+)
 from tools.memory_tool import register_memory_tools
 from tools.timer_tool import register_timer_tools
 from tools.ticket_tool import register_ticket_tools
@@ -93,6 +106,7 @@ READONLY_TOOL_NAMES = frozenset({
     "search", "list_memories", "search_memories", "calculate",
     "calendar_count", "read_file", "list_files", "file_info",
     "list_timers", "fetch_url",
+    "inspect_path_info", "inspect_app_version", "inspect_processes_and_tasks",
 })
 # 并行跑只读调用时最多几个线程：搜索是网络等待，3 个够用；
 # 再多对 Tavily/AnySearch 的配额和限速都没好处。
@@ -479,7 +493,8 @@ class AgentLoop:
     """
 
     def __init__(self, provider, gateway=None, task_store=None,
-                 search_service=None, max_tool_calls=MAX_TOOL_CALLS):
+                 search_service=None, max_tool_calls=None,
+                 max_task_cost_usd=None):
         self.provider = provider
         self.gateway = gateway or ToolGateway()
         self.task_store = task_store
@@ -488,7 +503,9 @@ class AgentLoop:
 
             self.task_store = TaskStore()
         self.search_service = search_service
-        self.max_tool_calls = max_tool_calls
+        self._explicit_max_tool_calls = max_tool_calls is not None
+        self.max_tool_calls = MAX_TOOL_CALLS if max_tool_calls is None else max_tool_calls
+        self.max_task_cost_usd = max_task_cost_usd
         # 按事确认的事项作用域：run() 开始时按本轮任务设定，
         # 没跑过 run() 时是 None（网关退回用 task_id 兜底）。
         self._matter_scope = None
@@ -503,6 +520,7 @@ class AgentLoop:
         # Firecrawl 抓取工具也登记一次（重复调都不报错）。
         register_file_tools()
         register_command_tools()
+        register_inspect_tools()
         register_timer_tools()
         register_fetch_tool()
         # Agent-Reach 接入（2026-12-02）：上网找资料的只读工具
@@ -511,6 +529,15 @@ class AgentLoop:
         # Paperclip 借鉴②③（2026-12-02）：任务工单（带为什么）
         # ＋认领锁工具，重复调不报错。
         register_ticket_tools()
+
+    def _effective_max_tool_calls(self, task):
+        """电脑排查默认放宽至 10 次（普通任务保持 8 次；调用方显式指定时以指定为准）。"""
+        if self._explicit_max_tool_calls:
+            return self.max_tool_calls
+        inv = (task or {}).get("investigation") or {}
+        if inv.get("active"):
+            return max(self.max_tool_calls, INVESTIGATION_MAX_TOOL_CALLS)
+        return self.max_tool_calls
 
     # ---------- 进度 ----------
 
@@ -640,14 +667,37 @@ class AgentLoop:
             task["matter_scope"] = matter_scope
             if goal != raw_goal:
                 task["goal_original"] = raw_goal
+            inv_profile = classify_investigation_task(goal)
+            inv_state = init_investigation_state(goal, inv_profile)
+            task["investigation"] = inv_state
+            skill_block = ""
+            active_skills = []
+            if inv_profile.get("is_computer_investigation"):
+                loaded_skill = load_investigation_skill()
+                if loaded_skill is not None:
+                    active_skills.append(loaded_skill.metadata.name)
+                    skill_block = (
+                        f"\n\n【已激活技能：{loaded_skill.metadata.name}】\n"
+                        f"{loaded_skill.body}\n"
+                        f"【本轮排查计划】{inv_state.get('plan_summary', '')}"
+                    )
+                else:
+                    skill_block = f"\n\n【本轮排查计划】{inv_state.get('plan_summary', '')}"
+            task["active_skills"] = active_skills
+            sys_content = (
+                build_loop_system_message(
+                    channel=channel, persona_mode=persona_mode,
+                    tact_note=tact_note,
+                )
+                + skill_block
+            )
+            hist_msgs = _recent_history(history)
             messages = [
-                {"role": "system",
-                 "content": build_loop_system_message(
-                     channel=channel, persona_mode=persona_mode,
-                     tact_note=tact_note)},
-                *_recent_history(history),
+                {"role": "system", "content": sys_content},
+                *hist_msgs,
                 {"role": "user", "content": user_prompt},
             ]
+            task["turn_start_index"] = 1 + len(hist_msgs)
             task["messages"] = messages
             task["status"] = "RUNNING"
             self.task_store.save(task)
@@ -777,6 +827,18 @@ class AgentLoop:
                 "请重新调一次这个工具。"
             )
         self._fill_missing_tool_replies(messages, missing_placeholder)
+        if isinstance(task.get("investigation"), dict):
+            approved_tool = approval.get("tool") or ""
+            approved_args = approval.get("args") or {}
+            if approved_tool:
+                update_investigation_state(
+                    task["investigation"],
+                    approved_tool,
+                    approved_args,
+                    None if user_declined else pending_tool_result,
+                    decision="cancelled" if user_declined else "ok",
+                    reason="用户取消了确认卡" if user_declined else "",
+                )
         return (
             len(task.get("tool_calls") or []),
             dict(task.get("failures") or {}),
@@ -806,6 +868,116 @@ class AgentLoop:
                     {"role": "tool", "tool_call_id": call_id, "content": placeholder}
                 )
 
+    # ---------- 工具轮思考路由与推理回传安全整理 ----------
+
+    @staticmethod
+    def _should_enable_tool_thinking(task):
+        """判断本轮工具调用是否打开深度思考（只对电脑排查或失败换路打开）。"""
+        if not isinstance(task, dict) or task.get("thinking_degraded"):
+            return False
+        inv = task.get("investigation") or {}
+        return bool(inv.get("active") or inv.get("escalated_thinking"))
+
+    @staticmethod
+    def _prepare_thinking_messages(task, messages, thinking_mode):
+        """开启 thinking='enabled' + tools 时整理消息，确保绝不伪造 reasoning_content：
+        - 把本轮之前的普通对话历史折叠为 system 里的纯事实上下文摘要；
+        - 若本轮早先轮次曾以 thinking='disabled' 跑过工具（缺少 reasoning_content），
+          把那些已完成早期工具轮折叠为本轮 user 消息里的纯事实进度，只保留带真实
+          reasoning_content 的尾部；
+        - 绝不修改 task['messages']，也绝不往 assistant 消息塞空字符串或编造推理。
+        """
+        if thinking_mode != "enabled" or not messages:
+            return messages
+        turn_start = (task or {}).get("turn_start_index")
+        if not isinstance(turn_start, int) or turn_start < 1 or turn_start >= len(messages):
+            turn_start = 1
+            for idx in range(len(messages) - 1, 0, -1):
+                if messages[idx].get("role") == "user":
+                    turn_start = idx
+                    break
+
+        sys_msg = copy.deepcopy(messages[0])
+        prefix_history = messages[1:turn_start]
+        if prefix_history:
+            hist_lines = []
+            for m in prefix_history:
+                role_label = "用户" if m.get("role") == "user" else "助手"
+                text = (m.get("content") or "").strip()
+                if text:
+                    hist_lines.append(f"- {role_label}：{text[:1200]}")
+            if hist_lines:
+                sys_msg["content"] = (
+                    (sys_msg.get("content") or "")
+                    + "\n\n【本轮之前对话要点（纯事实上下文，非推理内容）】\n"
+                    + "\n".join(hist_lines)
+                )
+
+        current_turn = [copy.deepcopy(m) for m in messages[turn_start:]]
+        if not current_turn:
+            return [sys_msg]
+
+        # 检查 current_turn 是否有缺少 reasoning_content 的早期 disabled 轮次
+        last_missing_idx = -1
+        for idx, m in enumerate(current_turn):
+            if m.get("role") == "assistant" and not m.get("reasoning_content"):
+                last_missing_idx = idx
+        if last_missing_idx == -1:
+            return [sys_msg] + current_turn
+
+        # 找到该 assistant 消息及其关联的 tool 回复之后的切分点
+        cut_idx = last_missing_idx + 1
+        while cut_idx < len(current_turn) and current_turn[cut_idx].get("role") == "tool":
+            cut_idx += 1
+
+        tool_results_by_id = {
+            m.get("tool_call_id"): (m.get("content") or "").strip()
+            for m in current_turn[1:cut_idx]
+            if m.get("role") == "tool"
+        }
+        early_notes = []
+        for m in current_turn[1:cut_idx]:
+            if m.get("role") == "assistant":
+                for call in m.get("tool_calls") or []:
+                    cid = call.get("id") or ""
+                    fn = (call.get("function") or {}).get("name") or "tool"
+                    fargs = (call.get("function") or {}).get("arguments") or ""
+                    res_text = tool_results_by_id.get(cid, "")
+                    early_notes.append(
+                        f"- 已调用 {fn}({fargs[:180]}) -> {res_text[:300]}"
+                    )
+                if not (m.get("tool_calls") or []) and (m.get("content") or "").strip():
+                    early_notes.append(f"- 早期回复：{(m.get('content') or '').strip()[:300]}")
+        if early_notes and current_turn[0].get("role") == "user":
+            current_turn[0]["content"] = (
+                (current_turn[0].get("content") or "")
+                + "\n\n【本轮已执行的早期步骤（纯事实结果，非推理内容）】\n"
+                + "\n".join(early_notes)
+            )
+        return [sys_msg, current_turn[0]] + current_turn[cut_idx:]
+
+    def _investigation_gate(self, task, messages, reply, tool_calls_made, max_tool_calls):
+        """电脑排查硬完成门禁：未取够证据或遇工作区围栏未换路时提醒继续，达上限则补全证据清单。"""
+        inv = task.get("investigation")
+        if not isinstance(inv, dict) or not inv.get("active"):
+            return reply, True
+        gate = evaluate_investigation_gate(inv, reply, tool_calls_made, max_tool_calls)
+        action = gate.get("action")
+        if action == "remind":
+            inv["reminders_sent"] = int(inv.get("reminders_sent") or 0) + 1
+            self._replace_last_assistant_reply(messages, "（当前排查证据还不够，我继续按线索查。）")
+            messages.append({"role": "user", "content": gate["reminder_message"]})
+            task["messages"] = messages
+            self.task_store.save(task)
+            return reply, "remind"
+        if action == "force_append":
+            appendix = format_investigation_evidence_appendix(inv)
+            if appendix and "【排查证据与未覆盖范围】" not in (reply or ""):
+                updated = ((reply or "").rstrip() + "\n" + appendix).strip()
+                self._replace_last_assistant_reply(messages, updated)
+                return updated, True
+        return reply, True
+
     # ---------- 主循环 ----------
 
     def _run_rounds(self, task, messages, failures, tool_calls_made,
@@ -820,23 +992,32 @@ class AgentLoop:
         registry_snapshot = snapshot_registry()
         tools = tool_definitions(registry_snapshot)
         stopped_reason = ""
+        effective_max_tool_calls = self._effective_max_tool_calls(task)
+        max_rounds = effective_max_tool_calls + MAX_INVESTIGATION_REMINDERS + 4
         # 第 0 步地基：计时——每轮模型调用、每次工具执行各花多久都记下来，
         # 26 号“慢在哪”才有数。只量时间、不改行为；异常提前返回时已量的还在。
         timer = Timer()
         round_no = 1
 
         while True:
-            # 1. 发一轮请求（带工具定义，思考关掉——这轮只做“调哪个工具”的路由判断，不用深想；思考只在最后回答那轮开；
-            #    费用记工具账本）。
+            if round_no > max_rounds:
+                stopped_reason = f"本轮排查轮次已达上限（{max_rounds} 轮），停止继续调用。"
+                break
+            if self.max_task_cost_usd is not None and total_cost >= self.max_task_cost_usd:
+                stopped_reason = f"本轮费用已达上限（${self.max_task_cost_usd:.4f}），停止继续调用模型。"
+                break
+            # 1. 发一轮请求（按任务类型和是否失败换路决定思考开关，费用记工具账本）。
             # 12 号：进度——每轮问模型前记一笔，前端能看到现在是第几轮。
             self._set_progress(
                 task, "model", f"正在问模型（第 {round_no} 轮）…",
                 round_no, tool_calls_made,
             )
+            tool_thinking = "enabled" if self._should_enable_tool_thinking(task) else "disabled"
+            req_messages = self._prepare_thinking_messages(task, messages, tool_thinking)
             with timer.measure("model_ms"):
                 response = self.provider.chat_with_tools(
-                    messages, tools,
-                    thinking="disabled",
+                    req_messages, tools,
+                    thinking=tool_thinking,
                     ledger="tool",
                     task_id=task_id,
                     trace_id=trace_id,
@@ -850,12 +1031,16 @@ class AgentLoop:
             tool_calls = response.get("tool_calls") or []
             if tool_calls:
                 assistant_msg["tool_calls"] = tool_calls
+                if tool_thinking == "enabled" and not response.get("reasoning_content"):
+                    logger.warning(
+                        "模型在 thinking='enabled' 工具轮未返回 reasoning_content，后续轮次安全降级关思考。"
+                    )
+                    task["thinking_degraded"] = True
             messages.append(assistant_msg)
             task["messages"] = messages
 
             # 2. 模型直接回答了：先过 51 号门禁（行情数据没搜过不能直接答），
-            #    再校验引用的数是不是要问的那天的（50/54 号），有错就纠正一轮，
-            #    再结束本轮。
+            #    再过电脑排查硬门禁，最后校验日期（50/54 号）。
             if not tool_calls:
                 reply = response.get("text") or ""
                 reply, gate_outcome = self._search_first_gate(task, messages, reply)
@@ -866,6 +1051,12 @@ class AgentLoop:
                 if gate_outcome is False:
                     return self._finish(task, messages, reply,
                                         tool_calls_made, total_cost, cost_unknown, timer)
+                reply, inv_outcome = self._investigation_gate(
+                    task, messages, reply, tool_calls_made, effective_max_tool_calls,
+                )
+                if inv_outcome == "remind":
+                    round_no += 1
+                    continue
                 reply, total_cost, cost_unknown = self._correct_reply_dates(
                     reply, task, messages, total_cost, cost_unknown, timer
                 )
@@ -883,8 +1074,8 @@ class AgentLoop:
             executed_this_round = False
             idx = 0
             while idx < len(tool_calls):
-                if tool_calls_made >= self.max_tool_calls:
-                    stopped_reason = f"本轮工具调用已到上限（{self.max_tool_calls} 次），没执行的部分跳过。"
+                if tool_calls_made >= effective_max_tool_calls:
+                    stopped_reason = f"本轮工具调用已到上限（{effective_max_tool_calls} 次），没执行的部分跳过。"
                     self._fill_missing_tool_replies(messages, stopped_reason)
                     break
                 call = tool_calls[idx]
@@ -902,7 +1093,7 @@ class AgentLoop:
                             break
                         batch.append(tool_calls[j])
                         j += 1
-                    remaining = self.max_tool_calls - tool_calls_made
+                    remaining = effective_max_tool_calls - tool_calls_made
                     run_batch = batch[:remaining]
                     if len(run_batch) >= 2:
                         self._set_progress(
@@ -931,7 +1122,7 @@ class AgentLoop:
                         if len(run_batch) < len(batch):
                             # 这一批没跑完（到了上限）：剩下的跳过。
                             stopped_reason = (
-                                f"本轮工具调用已到上限（{self.max_tool_calls} 次），"
+                                f"本轮工具调用已到上限（{effective_max_tool_calls} 次），"
                                 "没执行的部分跳过。"
                             )
                             self._fill_missing_tool_replies(messages, stopped_reason)
@@ -1031,6 +1222,12 @@ class AgentLoop:
             final_text, total_cost, cost_unknown = self._final_answer(
                 task, messages, total_cost, cost_unknown
             )
+        inv = task.get("investigation") or {}
+        if inv.get("active") and not inv.get("evidence_found"):
+            appendix = format_investigation_evidence_appendix(inv)
+            if appendix and "【排查证据与未覆盖范围】" not in (final_text or ""):
+                prefix = f"{stopped_reason}\n" if stopped_reason else ""
+                final_text = (prefix + (final_text or "").rstrip() + "\n" + appendix).strip()
         messages.append({"role": "assistant", "content": final_text})
         task["messages"] = messages
         # 51 号：最后这轮回答也要过门禁（工具次数用完后的兜底回答
@@ -1216,6 +1413,12 @@ class AgentLoop:
             if intercepted is not None:
                 return intercepted
 
+        inv_state = task.get("investigation") or {}
+        turn_context = {
+            "origin": "user",
+            "is_investigation": bool(inv_state.get("active")),
+            "is_low_risk_metadata_query": bool(inv_state.get("is_low_risk_metadata_query")),
+        }
         outcome = self.gateway.execute(
             tool_name, args,
             task_id=task["task_id"],
@@ -1225,6 +1428,7 @@ class AgentLoop:
             run_id=task.get("run_id"),
             registry_snapshot=registry_snapshot,
             matter_scope=getattr(self, "_matter_scope", None) or task.get("matter_scope"),
+            turn_context=turn_context,
         )
         if outcome["decision"] == "needs_approval":
             # 2026-11-21 网页测第二轮 #5：同一次删除只弹一张卡——
@@ -1288,6 +1492,9 @@ class AgentLoop:
             content = f"工具调用被拒绝：{outcome['reason']}"
             key = _failure_key(tool_name, arguments_text)
             repeat = (failures.get(key, 0) + 1) >= REPEAT_FAIL_LIMIT
+            err_code, _ = classify_tool_error(
+                tool_name, None, decision="rejected", reason=outcome["reason"],
+            )
             return {
                 "outcome": "repeat_failed" if repeat else "done",
                 "tool_name": tool_name,
@@ -1298,12 +1505,16 @@ class AgentLoop:
                     "args": args,
                     "tool_call_id": tool_call_id,
                     "status": "rejected",
+                    "error_code": err_code,
                 },
                 "approval": None,
                 "failure_key": key,
                 "failure_increment": 1,
                 "search_args": None,
                 "search_result": None,
+                "raw_result": None,
+                "decision": "rejected",
+                "decision_reason": outcome["reason"],
             }
 
         result = outcome["result"] or {"ok": False, "data": None, "error": "工具没有返回结果"}
@@ -1322,6 +1533,13 @@ class AgentLoop:
             failure_increment = 1
             repeat = (failures.get(key, 0) + 1) >= REPEAT_FAIL_LIMIT
         content = self._tool_result_text(result)
+        err_code, _ = classify_tool_error(tool_name, result, decision="ok")
+        if err_code == "OUTSIDE_WORKSPACE":
+            content += (
+                "\n（系统提示：该路径在工作区写删围栏之外。禁止让主人复制文件或"
+                "建议永久放开磁盘权限；请改用 inspect_path_info 查看路径/同级目录，"
+                "或用 inspect_read_external 提交明确 scope_root 的工作区外受控只读请求。）"
+            )
         if outcome.get("matter_grant"):
             # 按事确认：这一步是按 用户 已批准的事项直接执行的，
             # 没再弹卡——提醒模型在最后汇报里写明，别让 用户 以为
@@ -1337,6 +1555,8 @@ class AgentLoop:
             "tool_call_id": tool_call_id,
             "status": status,
         }
+        if err_code:
+            record["error_code"] = err_code
         if tool_name == "add_memory":
             try:
                 from tools.turn_trace import build_memory_action_from_tool_result
@@ -1358,6 +1578,9 @@ class AgentLoop:
             # 48 号：调过搜索就把查询词记进任务里（界面上显示给 用户 看）。
             "search_args": args if tool_name == "search" else None,
             "search_result": result,
+            "raw_result": result,
+            "decision": "ok",
+            "decision_reason": "",
         }
 
     def _apply_tool_result(self, task, messages, failures, part):
@@ -1394,6 +1617,15 @@ class AgentLoop:
         )
         task["tool_calls"] = task.get("tool_calls") or []
         task["tool_calls"].append(part["record"])
+        if isinstance(task.get("investigation"), dict):
+            update_investigation_state(
+                task["investigation"],
+                part.get("tool_name") or "",
+                (part.get("record") or {}).get("args") or {},
+                part.get("raw_result"),
+                decision=part.get("decision") or "ok",
+                reason=part.get("decision_reason") or "",
+            )
         if part.get("search_args") is not None:
             self._record_search(
                 task, part["tool_name"],
@@ -1783,6 +2015,9 @@ class AgentLoop:
         goal = task.get("goal") or ""
         if needs_reasoning(goal):
             return "deep", "分类器说难（多步推理/比较/写代码/计划）"
+        inv = task.get("investigation") or {}
+        if (inv.get("active") or inv.get("escalated_thinking")) and not task.get("thinking_degraded"):
+            return "deep", "电脑排查或失败换路任务，最后回答保持深想"
         # 行情问题：搜到的数有没有配上要问的那天（50/54 号）。
         gate = self._search_first_status(task)
         if gate is not None:
