@@ -20,8 +20,12 @@ _SECRET_RES = [
     re.compile(r"(Bearer\s+)[^\s\"']+", re.IGNORECASE),
     re.compile(r"\b(?:sk|tvly)-[A-Za-z0-9_\-]{8,}\b"),
     re.compile(r"\bas_sk_[A-Za-z0-9_\-]{8,}\b"),
+    re.compile(r"\b(?:ghp|gho|ghu|ghs|github_pat)_[A-Za-z0-9_]{10,}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{6,}\b"),
     re.compile(
-        r"((?:api[_-]?key|apikey|token|password|passwd|secret|private[_-]?key)\s*[:=]\s*[\"']?)[^\"'\s,}]{6,}",
+        r"((?:api[_-]?key|apikey|token|password|passwd|secret|private[_-]?key|access[_-]?token|refresh[_-]?token|cookie|authorization)\s*[:=]\s*[\"']?)[^\"'\s,;}\r\n]{6,}",
         re.IGNORECASE,
     ),
 ]
@@ -37,6 +41,14 @@ def _redact_text(text):
             lambda m: (m.group(1) + _REDACTED) if m.lastindex else _REDACTED, out
         )
     return out
+
+
+def redact_sensitive_output(text):
+    """对返回给模型的只读外部文本做敏感令牌脱敏，返回 (脱敏文本, 是否触发过脱敏)。"""
+    if not isinstance(text, str):
+        return text, False
+    out = _redact_text(text)
+    return out, out != text
 
 
 def _redact_value(value):

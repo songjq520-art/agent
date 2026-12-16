@@ -38,6 +38,28 @@ def _precheck_run_command(args):
     return None, None
 
 
+def _classify_command_tool_error(message):
+    text = str(message or "").lower()
+    if "命令不存在" in text:
+        return "NOT_FOUND"
+    if "工作目录" in text:
+        return "OUTSIDE_WORKSPACE"
+    if "硬禁命令" in text or "permission" in text or "拒绝访问" in text or "access is denied" in text:
+        return "PERMISSION_DENIED"
+    return "EXECUTION_ERROR"
+
+
+def _classify_nonzero_stderr(stderr_text):
+    low = (stderr_text or "").lower()
+    if "access is denied" in low or "permission denied" in low or "拒绝访问" in low:
+        return "PERMISSION_DENIED"
+    if "used by another process" in low or "正由另一个进程使用" in low or "sharing violation" in low:
+        return "FILE_LOCKED"
+    if "cannot find the file" in low or "no such file" in low or "找不到指定的文件" in low or "找不到" in low:
+        return "NOT_FOUND"
+    return "COMMAND_FAILED"
+
+
 def _run_command(args):
     runner = CommandRunner(workspace_root())
     try:
@@ -47,8 +69,25 @@ def _run_command(args):
             confirmed=True,
             cwd_rel=args.get("cwd") or ".",
         )
+    except PermissionError as exc:
+        return {
+            "ok": False,
+            "data": None,
+            "error": str(exc),
+            "error_code": "PERMISSION_DENIED",
+        }
     except ToolError as exc:
-        return {"ok": False, "data": None, "error": str(exc)}
+        return {
+            "ok": False,
+            "data": None,
+            "error": str(exc),
+            "error_code": _classify_command_tool_error(str(exc)),
+        }
+    if isinstance(data, dict):
+        if data.get("timed_out"):
+            data["error_code"] = "TIMEOUT"
+        elif data.get("returncode", 0) != 0:
+            data["error_code"] = _classify_nonzero_stderr(data.get("stderr") or "")
     return {"ok": True, "data": data, "error": None}
 
 

@@ -21,6 +21,7 @@
 # 第一批先做到“误操作伤不到电脑”。
 
 import base64
+import os
 import re
 import unicodedata
 from pathlib import Path
@@ -784,3 +785,188 @@ def confirmation_scope_for_command(argv):
 def confirmation_scope_for_file(action, rel_path):
     """给一个文件操作算确认作用域：action 是 write / edit / delete。"""
     return f"{action}:{rel_path}"
+
+
+# ---------- 工作区外受控只读防护（2026-12-16 根治） ----------
+
+_EXT_SENSITIVE_DIRS = {
+    ".env", ".envrc", ".git", ".ssh", ".gnupg", ".aws", ".kube",
+    ".audit", ".trash", ".backups", ".cleanup",
+    "transcripts", "conversation_transcripts", "chat_history", "conversations",
+}
+_EXT_SENSITIVE_EXACT_NAMES = {
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+    "known_hosts", "authorized_keys",
+    "login data", "local state", "web data", "cookies", "cookies.sqlite",
+    "credentials", "credentials.json", "secrets.json", "secrets.yaml", "secrets.yml",
+    "token.json", "tokens.json", "soul.md",
+    "tasks.json", "budget_usage.json", "matter_approvals.json", "llm_calls.jsonl",
+}
+_EXT_SENSITIVE_PREFIXES = (
+    "id_rsa", "id_ed25519", "qq_config", "botpy",
+    "memory_ledger", "memory_events", "transcript", "chat_history",
+    "private_chat", "conversations",
+)
+_EXT_SENSITIVE_SUFFIXES = (
+    ".pem", ".key", ".pfx", ".p12", ".kdbx", ".secret",
+    ".db", ".sqlite", ".sqlite3",
+)
+
+_BROAD_UNIX_ROOTS = {"/", "/etc", "/usr", "/var", "/home", "/root", "/tmp", "/opt"}
+_BROAD_WIN_PARTS = {
+    "windows", "users", "program files", "program files (x86)", "programdata",
+}
+
+_STRICT_READONLY_VERSION_CLIS = {
+    "python", "python3", "py", "node", "npm", "pnpm",
+    "git", "pip", "java", "go", "rustc", "cargo", "dotnet",
+}
+_VERSION_HELP_FLAGS = {"--version", "-v", "--help", "-h", "version"}
+
+
+def _check_sensitive_path_obj(candidate: Path):
+    """按单个路径对象查敏感段/敏感文件名（跳过 test_ 前缀的临时测试目录名）。"""
+    parts = candidate.parts
+    if not parts:
+        return False, ""
+    for idx, part in enumerate(parts):
+        low = part.lower()
+        is_last = idx == len(parts) - 1
+        if not is_last and low.startswith("test_"):
+            continue
+        if low == ".env" or low.startswith(".env.") or low == ".envrc":
+            return True, f"敏感环境配置文件不可读：{part}"
+        if low in _EXT_SENSITIVE_DIRS:
+            return True, f"受保护敏感目录不可读：{part}"
+        if is_last or not low.startswith("test_"):
+            if low in _EXT_SENSITIVE_EXACT_NAMES:
+                return True, f"受保护敏感文件不可读：{part}"
+            if any(low.startswith(prefix) for prefix in _EXT_SENSITIVE_PREFIXES):
+                return True, f"受保护凭据/记忆/聊天文件不可读：{part}"
+            if any(low.endswith(suffix) for suffix in _EXT_SENSITIVE_SUFFIXES):
+                return True, f"受保护密钥/数据库文件不可读：{part}"
+    return False, ""
+
+
+def is_sensitive_external_path(path):
+    """判断工作区外路径（含解析后的真实路径）是否属于敏感文件或受保护目录。
+
+    即使落在已批准的只读根目录下，.env、密钥、凭据、记忆库、私人聊天、
+    SOUL.md、QQ 配置等也一律拒绝或跳过。返回 (blocked: bool, reason: str)。
+    """
+    if not path:
+        return True, "路径为空"
+    raw = Path(path)
+    blocked, reason = _check_sensitive_path_obj(raw)
+    if blocked:
+        return True, reason
+    try:
+        real = Path(os.path.realpath(str(raw)))
+    except OSError:
+        return False, ""
+    blocked, reason = _check_sensitive_path_obj(real)
+    if blocked:
+        return True, reason
+    return False, ""
+
+
+def is_broad_external_root(path, recursive=False):
+    """拒绝全盘扫描、系统顶层目录、用户根目录和 AppData 顶层。
+
+    返回 (too_broad: bool, reason: str)。
+    """
+    if not path:
+        return True, "路径为空"
+    try:
+        raw = Path(path).expanduser()
+        real = Path(os.path.realpath(str(raw)))
+    except OSError as exc:
+        return True, f"路径无效：{exc}"
+
+    try:
+        home_real = Path(os.path.realpath(str(Path.home())))
+    except OSError:
+        home_real = None
+
+    for p in (raw, real):
+        norm = str(p).replace("\\", "/").rstrip("/") or "/"
+        low = norm.lower()
+        # 磁盘根或 POSIX 根
+        if len(p.parts) <= 1 or low in _BROAD_UNIX_ROOTS:
+            return True, f"范围过大：不允许直接对根目录（{p}）扫描或列目录，请缩小到具体程序目录"
+        if home_real is not None and p == home_real:
+            return True, f"范围过大：不允许直接扫描用户主目录（{p}），请缩小到具体子目录"
+        # Windows 顶层系统/用户目录（如 C:\Users、C:\Windows、C:\ProgramData）
+        if len(p.parts) == 2 and p.parts[1].lower() in _BROAD_WIN_PARTS:
+            return True, f"范围过大：不允许直接扫描系统或顶层用户目录（{p}），请缩小到具体程序目录"
+        # C:\Users\<name> 或 C:\Users\<name>\AppData / AppData\Local / AppData\Roaming
+        parts_low = [part.lower() for part in p.parts]
+        if len(parts_low) >= 3 and parts_low[1] == "users":
+            if len(parts_low) == 3:
+                return True, f"范围过大：不允许直接扫描用户目录（{p}），请缩小到具体程序目录"
+            if len(parts_low) == 4 and parts_low[3] == "appdata":
+                return True, f"范围过大：不允许直接扫描 AppData 顶层（{p}），请缩小到具体程序目录"
+            if len(parts_low) == 5 and parts_low[3] == "appdata" and parts_low[4] in ("local", "locallow", "roaming"):
+                return True, f"范围过大：不允许直接扫描 AppData\\{parts_low[4]} 顶层（{p}），请缩小到具体程序目录"
+        if recursive and len(p.parts) <= 2:
+            return True, f"范围过大：不允许在顶层目录（{p}）执行递归检索，请指定具体程序目录"
+    return False, ""
+
+
+def resolve_real_path_under_root(root, target):
+    """解析真实路径并校验是否仍落在已批准 root 下（防符号链接/junction 逃逸）。
+
+    返回 (ok: bool, real_target: Path | None, error_code: str, reason: str)。
+    """
+    try:
+        real_root = Path(os.path.realpath(str(root)))
+        cand = Path(target)
+        if not cand.is_absolute():
+            cand = real_root / cand
+        real_target = Path(os.path.realpath(str(cand)))
+    except OSError as exc:
+        return False, None, "EXECUTION_ERROR", f"路径解析失败：{exc}"
+
+    if real_target != real_root and real_root not in real_target.parents:
+        return (
+            False,
+            real_target,
+            "SYMLINK_ESCAPE",
+            f"路径解析后逃逸出已批准范围：{target} -> {real_target}",
+        )
+    blocked, reason = is_sensitive_external_path(cand)
+    if blocked:
+        return False, real_target, "SENSITIVE_PATH_BLOCKED", reason
+    blocked, reason = is_sensitive_external_path(real_target)
+    if blocked:
+        return False, real_target, "SENSITIVE_PATH_BLOCKED", reason
+    return True, real_target, "", ""
+
+
+def is_strict_readonly_command(argv):
+    """严格判定一条命令是否属于可信低风险只读元数据查询。
+
+    仅在同时满足 classify_command(argv) == (0, '') 且命令形态为严格只读
+    元信息/查询时返回 True；绝不包含执行 .py/.js 脚本、pytest 或任意陌生程序。
+    """
+    try:
+        tier, _reason = classify_command(argv)
+    except ToolError:
+        return False
+    if tier != 0:
+        return False
+    normalized = [_normalize_arg(a) for a in argv]
+    prog = _program_name(normalized[0])
+    args = [t.lower() for t in normalized[1:]]
+    if prog == "git" and args and args[0] in (
+        "status", "diff", "log", "branch", "show", "rev-parse",
+        "--version", "-v", "--help", "-h",
+    ):
+        return True
+    if prog in ("where", "which", "whoami", "hostname"):
+        return True
+    if prog in _STRICT_READONLY_VERSION_CLIS and args and all(
+        a in _VERSION_HELP_FLAGS for a in args
+    ):
+        return True
+    return False

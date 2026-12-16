@@ -19,6 +19,7 @@
 #   Workspace 本体会再扫一遍受保护内容，彻底删含密钥/.env 的树
 #   会被它直接拒绝。
 
+import errno
 import os
 
 from tools.errors import ToolError
@@ -37,13 +38,57 @@ def _workspace():
     return Workspace(workspace_root())
 
 
+def _classify_file_error(message):
+    text = str(message or "")
+    if "路径超出工作区" in text:
+        return "OUTSIDE_WORKSPACE"
+    if "密钥文件" in text or ".env 文件" in text or "受保护" in text:
+        return "SENSITIVE_PATH_BLOCKED"
+    if "文件不存在" in text or "目录不存在" in text:
+        return "NOT_FOUND"
+    if "不是纯文本" in text:
+        return "ENCODING_ERROR"
+    if "文件太大" in text:
+        return "FILE_TOO_LARGE"
+    if "被占用" in text:
+        return "FILE_LOCKED"
+    if "权限" in text:
+        return "PERMISSION_DENIED"
+    return "EXECUTION_ERROR"
+
+
 def _guarded(call):
-    """把 Workspace 的异常翻成工具包络：不让异常穿到网关变成
-    “执行时出错”的糊涂账，原因原样给模型看，让它改正再来。"""
+    """把 Workspace 的异常翻成结构化工具包络（含 error_code）：原因原样给模型看，驱动自动换路。"""
     try:
         data = call()
+    except PermissionError as exc:
+        return {
+            "ok": False,
+            "data": None,
+            "error": f"权限不足，无法访问：{exc}",
+            "error_code": "PERMISSION_DENIED",
+        }
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in (32, 33) or getattr(exc, "errno", None) == errno.EBUSY:
+            return {
+                "ok": False,
+                "data": None,
+                "error": f"文件正在被其他程序占用：{exc}",
+                "error_code": "FILE_LOCKED",
+            }
+        return {
+            "ok": False,
+            "data": None,
+            "error": str(exc),
+            "error_code": _classify_file_error(str(exc)),
+        }
     except ToolError as exc:
-        return {"ok": False, "data": None, "error": str(exc)}
+        return {
+            "ok": False,
+            "data": None,
+            "error": str(exc),
+            "error_code": _classify_file_error(str(exc)),
+        }
     return {"ok": True, "data": data, "error": None}
 
 
