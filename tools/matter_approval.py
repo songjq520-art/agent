@@ -34,10 +34,13 @@
 #   主流程（大不了下次还问一次， fail-safe 往严的方向倒）。
 
 import json
+import os
 import re
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+
+from tools.permissions import resolve_real_path_under_root
 
 # 删记忆是不可逆动作：记忆删了只能靠撤销/恢复流程找回来，
 # 不算「事项内后续步骤」，永远单独确认。
@@ -49,6 +52,7 @@ _IRREVERSIBLE_TOOLS = {"delete_memory", "delete_memories"}
 _WRITE_DELETE_PROGRAMS = {
     "rm", "del", "rmdir", "rd", "remove-item", "unlink",
     "mv", "move", "cp", "copy", "copy-item", "move-item",
+    "robocopy", "xcopy",
     "mkdir", "md", "set-content", "out-file", "add-content",
     "clear-content", "new-item", "rename-item", "touch",
 }
@@ -134,12 +138,26 @@ def _command_fresh_reason(argv, workspace_root):
     return None
 
 
-def requires_fresh_confirmation(tool, args, workspace_root=None):
+def _path_within_approved_roots(target_path, approved_roots):
+    """检查目标路径是否落在任一已批准的只读根目录下（按真实路径比对，防穿越/逃逸）。"""
+    if not target_path or not approved_roots:
+        return False
+    for root in approved_roots:
+        ok, _real, _code, _reason = resolve_real_path_under_root(root, target_path)
+        if ok:
+            return True
+    return False
+
+
+def requires_fresh_confirmation(tool, args, workspace_root=None, grant=None):
     """有了事项批准之后，这一步还要不要单独再确认一次。
 
-    tool 是注册表里的登记字典，args 是本次调用参数。
+    tool 是注册表里的登记字典，args 是本次调用参数，grant 是本轮已有
+    的批准记录（可选）。
     返回原因字符串 = 还要单独确认；返回 None = 在已批准事项范围内，
     直接做。判不准时返回 None（按在范围内，用户 定的口径）。
+    注意：readonly_inspect 批准严禁借道写删/执行命令；inspect_read_external
+    只允许落在已批准的 approved_read_roots 范围内。
     """
     if not isinstance(tool, dict):
         return None
@@ -155,7 +173,24 @@ def requires_fresh_confirmation(tool, args, workspace_root=None):
     if name == "delete_file" and args.get("permanent"):
         return "彻底删除是不可逆动作，要单独确认"
     if name == "run_command":
-        return _command_fresh_reason(args.get("argv") or [], workspace_root)
+        fresh = _command_fresh_reason(args.get("argv") or [], workspace_root)
+        if fresh:
+            return fresh
+
+    if isinstance(grant, dict):
+        grant_kind = grant.get("grant_kind") or "general"
+        approved_roots = grant.get("approved_read_roots") or []
+        if grant_kind == "readonly_inspect" and name != "inspect_read_external":
+            return "本轮批准仅限受控只读排查，写/删/执行命令等操作必须单独确认"
+        if name == "inspect_read_external":
+            target_path = str(args.get("path") or "").strip()
+            req_scope = str(args.get("scope_root") or "").strip()
+            if not approved_roots:
+                return "当前批准未包含工作区外只读范围，需单独确认"
+            if not _path_within_approved_roots(target_path, approved_roots):
+                return "目标路径超出本轮已批准的只读范围，需单独确认"
+            if req_scope and not _path_within_approved_roots(req_scope, approved_roots):
+                return "请求的范围根目录超出本轮已批准的只读范围，需单独确认"
     return None
 
 
@@ -181,16 +216,39 @@ class MatterApprovalStore:
             pass
         return {}
 
-    def grant(self, scope, note=""):
+    def grant(self, scope, note="", *, grant_kind="general", approved_read_roots=None):
         """登记一条事项批准。note 只记工具名级别的摘要，不记参数
-        内容（参数里可能有文件正文，绝不抄进批准记录）。"""
+        内容（参数里可能有文件正文，绝不抄进批准记录）。
+        同轮多次确认时会合并 approved_read_roots；若只有只读工具
+        获批，grant_kind 保持 'readonly_inspect'，绝不借道写删。"""
         if not scope:
             return
+        norm_roots = []
+        for r in approved_read_roots or []:
+            text = str(r or "").strip()
+            if not text:
+                continue
+            try:
+                norm_roots.append(str(Path(os.path.realpath(text))))
+            except OSError:
+                norm_roots.append(text)
         with self._lock:
             data = self._load()
+            existing = data.get(str(scope)) if isinstance(data.get(str(scope)), dict) else {}
+            merged_roots = []
+            for r in list(existing.get("approved_read_roots") or []) + norm_roots:
+                if r and r not in merged_roots:
+                    merged_roots.append(r)
+            existing_kind = existing.get("grant_kind")
+            if existing_kind == "general" or grant_kind == "general":
+                final_kind = "general"
+            else:
+                final_kind = "readonly_inspect"
             data[str(scope)] = {
                 "granted_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 "note": str(note or "")[:120],
+                "grant_kind": final_kind,
+                "approved_read_roots": merged_roots,
             }
             try:
                 self.file_path.parent.mkdir(parents=True, exist_ok=True)

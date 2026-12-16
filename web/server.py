@@ -265,6 +265,24 @@ def _human_approval_summary(tool, args):
     if tool == "revive_memory":
         text = (args.get("text") or "").strip()
         return f"恢复记忆「{text}」" if text else "恢复一条已删记忆"
+    if tool == "inspect_read_external":
+        action_labels = {
+            "list": "列出目录",
+            "search": "窄搜日志/文件",
+            "read_tail": "只读文件尾部",
+            "read_lines": "只读分页",
+        }
+        action_label = action_labels.get(args.get("action") or "", "受控只读")
+        path = (args.get("path") or "").strip()
+        scope_root = (args.get("scope_root") or path).strip()
+        return (
+            f"工作区外受控只读（{action_label}）：目标「{path}」，"
+            f"批准范围「{scope_root}」（仅限本轮只读，不含写删）"
+        )
+    if tool == "run_command":
+        argv = [str(a) for a in (args.get("argv") or [])]
+        cmd = " ".join(argv)[:160].strip()
+        return f"执行命令「{cmd}」" if cmd else "执行一条本地命令"
     return "确认执行这个操作"
 
 

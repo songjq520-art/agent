@@ -49,7 +49,10 @@
 import contextvars
 import json
 import math
+import os
+import re
 import threading
+from pathlib import Path
 
 from tasks.task_store import approval_expired, approval_sha256, make_approval
 from tools.audit import AuditLog
@@ -57,6 +60,11 @@ from tools.matter_approval import (
     MatterApprovalStore,
     default_store_path,
     requires_fresh_confirmation,
+)
+from tools.permissions import (
+    is_broad_external_root,
+    is_sensitive_external_path,
+    is_strict_readonly_command,
 )
 from tools.tool_registry import get_tool
 
@@ -311,7 +319,7 @@ class ToolGateway:
 
     def execute(self, tool_name, args, task_id=None, trace_id=None,
                 tool_call_id=None, confirmed=False, run_id=None,
-                registry_snapshot=None, matter_scope=None):
+                registry_snapshot=None, matter_scope=None, turn_context=None):
         """执行一次工具调用，返回决定字典：
         {"decision": "ok" / "rejected" / "needs_approval",
          "result": 工具返回（ok 时才有）,
@@ -326,20 +334,12 @@ class ToolGateway:
         要确认的工具不再逐步建卡——直接执行并在返回里标
         matter_grant=True（循环会提醒模型在汇报里写明）；只有
         requires_fresh_confirmation 认定的四种例外（超范围、写/删
-        围栏外、不可逆、对外发送/花钱/下承诺）才照旧建卡。
-        见 tools/matter_approval.py。
+        围栏外、不可逆、对外发送/花钱/下承诺）以及 readonly_inspect
+        作用域边界才照旧建卡。见 tools/matter_approval.py。
 
-        参数 confirmed：True 表示这次是 用户 点了确认后执行的
-        （resolve_approval 调进来），跳过“要确认”的检查，但参数校验、
-        禁令、风险等级照样过一遍——确认不能绕过这些。
-        参数 run_id：所属任务的本次运行编号，和 task_id 一起写进确认记录，
-        执行校验时核对归属用；不传时确认记录里记 None。
-        参数 registry_snapshot：任务开始时取的注册表快照（见
-        tool_registry.snapshot_registry）。传了就按快照查登记——
-        模型手里的定义和这次执行是同一代，中间发生热加载
-        （注销＋同名重新登记）也不许把这个任务的调用拐到新实现
-        上（F14）；不传按当前登记表查（定时器、MCP 服务端等
-        没有“任务定义快照”的调用方走这条）。
+        参数 turn_context：可信的当轮请求上下文（来自循环对主人原话的分类，
+        绝不取自模型参数），仅用于在主人明确要求低风险只读元数据查询时，
+        让严格只读 Tier 0 命令免重复弹卡。
         """
         extra = {"task_id": task_id or "", "trace_id": trace_id or ""}
 
@@ -348,6 +348,13 @@ class ToolGateway:
         # 查询词是用户的问题原文，不含密钥。
         if tool_name == "search":
             extra["args"] = args
+        elif tool_name.startswith("inspect_") and isinstance(args, dict):
+            # 受控只读审计：记目标路径、批准范围、操作类型，绝不记文件内容原文
+            extra["target_path"] = str(args.get("path") or args.get("target") or "")
+            if args.get("scope_root"):
+                extra["scope_root"] = str(args.get("scope_root"))
+            if args.get("action"):
+                extra["action"] = str(args.get("action"))
 
         # 第 1 关：登记检查——没登记的工具一律不执行。
         # 带快照的任务按快照查（F14）：快照里没有就是这个任务的
@@ -427,39 +434,61 @@ class ToolGateway:
         # 同一轮任务里 用户 点过一张卡，本轮后续步骤也不再逐步问；
         # 批准只顶这一轮，任务结束由循环撤掉（见 agent_loop.run）。
         matter_grant_used = False
+        trusted_readonly_used = False
         if tool["needs_confirmation"] and not confirmed:
-            scope = matter_scope or task_id
-            fresh_reason = None
-            if scope and self.matter_store.has_grant(scope):
-                fresh_reason = requires_fresh_confirmation(
-                    tool, args, workspace_root=_workspace_root_for_fence(),
+            if (
+                tool_name == "run_command"
+                and isinstance(turn_context, dict)
+                and turn_context.get("origin") == "user"
+                and (
+                    turn_context.get("is_low_risk_metadata_query")
+                    or turn_context.get("is_investigation")
                 )
-                if fresh_reason is None:
-                    matter_grant_used = True
-                    self._audit(
-                        tool_name, "matter_grant", True,
-                        "用户 已批准本事项，按事确认直接执行，不再逐步确认。",
-                        {**extra, "matter_scope": scope},
-                        confirmed=True,
-                    )
-            if not matter_grant_used:
-                approval = make_approval(
-                    tool_name, args, tool_call_id or "", tool["risk_level"],
-                    task_id=task_id, run_id=run_id, matter_scope=scope,
-                )
+                and is_strict_readonly_command((args or {}).get("argv") or [])
+            ):
+                trusted_readonly_used = True
                 self._audit(
-                    tool_name, "needs_approval", False,
-                    "等 用户 确认后才执行。"
-                    + (f"（{fresh_reason}）" if fresh_reason else ""),
-                    {**extra, "approval_id": approval["approval_id"]},
+                    tool_name, "trusted_readonly_grant", True,
+                    "主人当轮明确请求的严格只读 Tier 0 元数据查询，免重复建卡。",
+                    {**extra, "confirmation_source": "trusted-user-tier0-readonly"},
+                    confirmed=True,
                 )
-                return {
-                    "decision": "needs_approval",
-                    "result": None,
-                    "reason": "",
-                    "approval": approval,
-                    "matter_grant": False,
-                }
+            else:
+                scope = matter_scope or task_id
+                fresh_reason = None
+                if scope and self.matter_store.has_grant(scope):
+                    grant = self.matter_store.get(scope)
+                    fresh_reason = requires_fresh_confirmation(
+                        tool, args,
+                        workspace_root=_workspace_root_for_fence(),
+                        grant=grant,
+                    )
+                    if fresh_reason is None:
+                        matter_grant_used = True
+                        self._audit(
+                            tool_name, "matter_grant", True,
+                            "用户 已批准本事项，按事确认直接执行，不再逐步确认。",
+                            {**extra, "matter_scope": scope},
+                            confirmed=True,
+                        )
+                if not matter_grant_used:
+                    approval = make_approval(
+                        tool_name, args, tool_call_id or "", tool["risk_level"],
+                        task_id=task_id, run_id=run_id, matter_scope=scope,
+                    )
+                    self._audit(
+                        tool_name, "needs_approval", False,
+                        "等 用户 确认后才执行。"
+                        + (f"（{fresh_reason}）" if fresh_reason else ""),
+                        {**extra, "approval_id": approval["approval_id"]},
+                    )
+                    return {
+                        "decision": "needs_approval",
+                        "result": None,
+                        "reason": "",
+                        "approval": approval,
+                        "matter_grant": False,
+                    }
 
         # 第 5 关：执行。无副作用的工具（side_effect_free=True，如搜索）按登记的
         #   timeout 掐表跑（见 _run_with_timeout）：超时只算“等不及了”，
@@ -497,12 +526,21 @@ class ToolGateway:
                 "reason": "",
                 "approval": None,
             }
+        audit_extra = dict(extra)
+        err_code = result.get("error_code")
+        if not err_code and isinstance(result.get("data"), dict):
+            err_code = result["data"].get("error_code")
+        if err_code:
+            audit_extra["error_code"] = err_code
+        if matter_grant_used:
+            audit_extra["confirmation_source"] = "matter-grant"
+        elif trusted_readonly_used:
+            audit_extra["confirmation_source"] = "trusted-user-tier0-readonly"
         self._audit(
             tool_name, "execute", bool(result["ok"]),
             "" if result["ok"] else str(result.get("error") or ""),
-            {**extra, "confirmation_source": "matter-grant"}
-            if matter_grant_used else extra,
-            confirmed=confirmed or matter_grant_used,
+            audit_extra,
+            confirmed=confirmed or matter_grant_used or trusted_readonly_used,
         )
         return {
             "decision": "ok",
@@ -781,9 +819,30 @@ class ToolGateway:
         matter_scope = approval.get("matter_scope")
         if matter_scope:
             try:
-                self.matter_store.grant(
-                    matter_scope, note=f"approved via {approval.get('tool', '')}",
-                )
+                approved_tool = approval.get("tool", "")
+                approved_args = approval.get("args") or {}
+                if approved_tool == "inspect_read_external":
+                    from tools.inspect_tool import resolve_inspect_scope_root
+
+                    scope_root = resolve_inspect_scope_root(approved_args)
+                    self.matter_store.grant(
+                        matter_scope,
+                        note=f"readonly approved via {approved_tool}",
+                        grant_kind="readonly_inspect",
+                        approved_read_roots=[scope_root] if scope_root else [],
+                    )
+                else:
+                    extra_roots = (
+                        _extract_command_read_roots(approved_args)
+                        if approved_tool == "run_command"
+                        else []
+                    )
+                    self.matter_store.grant(
+                        matter_scope,
+                        note=f"approved via {approved_tool}",
+                        grant_kind="general",
+                        approved_read_roots=extra_roots,
+                    )
             except Exception:  # noqa: BLE001 - 登记失败不拦已执行完的结果
                 pass
         return {
@@ -810,6 +869,34 @@ class ToolGateway:
             )
         except Exception:  # noqa: BLE001 - 审计失败不挡主流程
             pass
+
+
+def _extract_command_read_roots(approved_args):
+    """从已批准的 run_command 参数里提取非敏感、非过宽的绝对路径作为本轮只读根目录补充。"""
+    argv = [str(a) for a in ((approved_args or {}).get("argv") or [])]
+    if not argv:
+        return []
+    abs_re = re.compile(r"^([a-zA-Z]:[\\/]|\\\\|/)")
+    roots = []
+    for token in argv[1:]:
+        cleaned = token.strip().strip('"').strip("'")
+        if not abs_re.match(cleaned):
+            continue
+        p = Path(cleaned)
+        cand = p if p.is_dir() else p.parent
+        try:
+            real_cand = str(Path(os.path.realpath(str(cand))))
+        except OSError:
+            continue
+        blocked, _ = is_sensitive_external_path(real_cand)
+        if blocked:
+            continue
+        too_broad, _ = is_broad_external_root(real_cand, recursive=False)
+        if too_broad:
+            continue
+        if real_cand not in roots:
+            roots.append(real_cand)
+    return roots
 
 
 def _default_audit_path():
