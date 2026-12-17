@@ -79,3 +79,6 @@ memory/shadow_journal/
 
 # 技能草稿区（未转正的技能草稿，只在本地，不上传；同上补洞）
 skill_drafts/
+
+# 本地模型文件（ONNX embedding 等，大文件只在本机，不进 Git）
+models/

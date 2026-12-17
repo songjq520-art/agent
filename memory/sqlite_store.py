@@ -814,6 +814,11 @@ class SQLiteStore:
             if self._embedder_failed:
                 return False
             try:
+                if os.environ.get("SHIER_EMBEDDER", "").lower() == "onnx":
+                    from memory.onnx_embedder import OnnxEmbedder
+
+                    self._embedder = OnnxEmbedder()
+                    return True
                 from sentence_transformers import SentenceTransformer
 
                 # 本地加载，不碰 Hub：这台电脑离线也能从缓存起模型；

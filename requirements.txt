@@ -58,3 +58,7 @@ chinese-calendar==1.12.1
 # sentence-transformers 的传递依赖带进来，A+B 第 5 包补成直接
 # 声明，免得上游哪天不带了就静默炸。
 numpy>=2.0
+
+# Optional lightweight embedding runtime (SHIER_EMBEDDER=onnx)
+onnxruntime==1.31.1
+tokenizers==0.23.3
